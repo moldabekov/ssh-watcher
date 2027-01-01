@@ -296,7 +296,7 @@ Four BPF tracepoints compiled with CO-RE (Compile Once, Run Everywhere):
 - `tp/sock/inet_sock_set_state` – TCP connection established on SSH port
 - `tp/sched/sched_process_fork` – sshd fork chain tracking for PID-to-connection correlation
 - `tp/sched/sched_process_exec` – user shell spawned under sshd (auth success)
-- `tp/sched/sched_process_exit` – sshd session process exit (disconnect)
+- `tp/sched/sched_process_exit` – sshd session process exit (disconnect); other sshd processes, such as `sshd -T` config checks and the listener, are ignored
 
 A BPF LRU hash map (`conn_map`) propagates client IP/port through sshd's fork chain, enabling accurate per-session correlation even with concurrent connections.
 
@@ -349,6 +349,7 @@ ssh-watcher/
 ├── bpf/                       # Linux-only
 │   ├── ssh_monitor.bpf.c      # BPF tracepoints (C)
 │   ├── ssh_monitor.h          # Shared event struct
+│   ├── sshd_process.h         # Session process classifier (shared with unit tests)
 │   └── vmlinux.h              # Generated kernel BTF header (gitignored)
 ├── src/
 │   ├── main.zig               # Entry point, signal handling, main loop (comptime platform guards)

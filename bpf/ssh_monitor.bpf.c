@@ -3,6 +3,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_tracing.h>
 #include "ssh_monitor.h"
+#include "sshd_process.h"
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -25,6 +26,16 @@ struct {
     __type(key, __u32);
     __type(value, struct conn_info);
 } conn_map SEC(".maps");
+
+/* Live processes known to serve an SSH session (key: PID): forked by sshd, or
+ * an sshd that started a user's shell (covers socket-activated "sshd -i").
+ * Entries are removed on exit, so a reused PID never inherits one. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u32);
+    __type(value, __u8);
+} session_pids SEC(".maps");
 
 const volatile __u16 target_port = 22;
 
@@ -97,6 +108,11 @@ int handle_fork(struct trace_event_raw_sched_process_fork *ctx)
     __u32 parent_pid = ctx->parent_pid;
     __u32 child_pid = ctx->child_pid;
 
+    if (comm_is(parent_comm, "sshd")) {
+        __u8 known = 1;
+        bpf_map_update_elem(&session_pids, &child_pid, &known, BPF_ANY);
+    }
+
     struct conn_info *info = bpf_map_lookup_elem(&conn_map, &parent_pid);
     if (info) {
         struct conn_info ci;
@@ -143,6 +159,8 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
     __u32 ppid = BPF_CORE_READ(parent, tgid);
+    __u8 known = 1;
+    bpf_map_update_elem(&session_pids, &ppid, &known, BPF_ANY);
 
     struct ssh_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
     if (!e)
@@ -177,19 +195,25 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 }
 
 /*
- * Disconnect detection: fires when an sshd-session process exits.
+ * Disconnect detection: fires when a process serving an SSH session exits.
  */
 SEC("tp/sched/sched_process_exit")
 int handle_exit(struct trace_event_raw_sched_process_template *ctx)
 {
-    char comm[16] = {};
+    char comm[PROC_COMM_LEN] = {};
+    char parent_comm[PROC_COMM_LEN] = {};
     bpf_get_current_comm(&comm, sizeof(comm));
 
-    /* Only care about sshd process exits */
-    if (!is_sshd_comm(comm))
-        return 0;
-
     __u32 pid = bpf_get_current_pid_tgid() >> 32;
+    int known_session = bpf_map_delete_elem(&session_pids, &pid) == 0;
+
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct task_struct *parent = BPF_CORE_READ(task, real_parent);
+    BPF_CORE_READ_STR_INTO(&parent_comm, parent, comm);
+
+    /* Ignore sshd processes that serve no client (sshd -T, listener, ...) */
+    if (!is_ssh_session_process(comm, parent_comm, known_session))
+        return 0;
 
     struct ssh_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
     if (!e)
@@ -207,8 +231,7 @@ int handle_exit(struct trace_event_raw_sched_process_template *ctx)
         struct conn_info *info = bpf_map_lookup_elem(&conn_map, &pid);
         if (!info) {
             /* Try parent — sshd privsep monitor might have the entry */
-            struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-            __u32 ppid = BPF_CORE_READ(task, real_parent, tgid);
+            __u32 ppid = BPF_CORE_READ(parent, tgid);
             info = bpf_map_lookup_elem(&conn_map, &ppid);
         }
         if (info) {

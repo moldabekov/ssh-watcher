@@ -261,3 +261,60 @@ fn handleEvent(_: ?*anyopaque, data: ?*anyopaque, _: usize) callconv(.c) c_int {
     ctx.emit(ev);
     return 0;
 }
+
+// Tests for the classifier the BPF probe uses in handle_exit. The header is
+// plain C, so the same code runs here without loading anything in the kernel.
+const probe = @cImport(@cInclude("sshd_process.h"));
+
+const Process = struct { comm: []const u8, parent: []const u8, known_session: bool = false };
+
+fn isSessionProcess(comptime p: Process) bool {
+    // Kernel comm buffers are 16 bytes, NUL-padded.
+    const comm = comptime commBuffer(p.comm);
+    const parent = comptime commBuffer(p.parent);
+    return probe.is_ssh_session_process(&comm, &parent, @intFromBool(p.known_session)) != 0;
+}
+
+fn commBuffer(comptime name: []const u8) [16]u8 {
+    return (name ++ [_]u8{0} ** (16 - name.len)).*;
+}
+
+test "sshd config check run by another program is not a session" {
+    try std.testing.expect(!isSessionProcess(.{ .comm = "sshd", .parent = "clarion-agent" }));
+    try std.testing.expect(!isSessionProcess(.{ .comm = "sshd", .parent = "bash" }));
+}
+
+test "sshd config check run as an ssh remote command is not a session (OpenSSH 9.8+)" {
+    try std.testing.expect(!isSessionProcess(.{ .comm = "sshd", .parent = "sshd-session" }));
+}
+
+test "sshd listener stopping is not a session" {
+    try std.testing.expect(!isSessionProcess(.{ .comm = "sshd", .parent = "systemd" }));
+}
+
+test "sshd helper programs are not sessions" {
+    try std.testing.expect(!isSessionProcess(.{ .comm = "sshd-keygen", .parent = "systemd" }));
+    // Exits as soon as authentication finishes, while the session goes on.
+    try std.testing.expect(!isSessionProcess(.{ .comm = "sshd-auth", .parent = "sshd-session" }));
+}
+
+test "sshd-session is a session (OpenSSH 9.8+)" {
+    try std.testing.expect(isSessionProcess(.{ .comm = "sshd-session", .parent = "sshd" }));
+    try std.testing.expect(isSessionProcess(.{ .comm = "sshd-session", .parent = "sshd-session" }));
+}
+
+test "sshd-session orphaned by a listener restart is still a session" {
+    try std.testing.expect(isSessionProcess(.{ .comm = "sshd-session", .parent = "systemd" }));
+}
+
+test "sshd forked by sshd is a session (OpenSSH before 9.8)" {
+    try std.testing.expect(isSessionProcess(.{ .comm = "sshd", .parent = "sshd" }));
+}
+
+test "sshd orphaned by a listener restart is still a session (OpenSSH before 9.8)" {
+    try std.testing.expect(isSessionProcess(.{ .comm = "sshd", .parent = "systemd", .known_session = true }));
+}
+
+test "user command started by sshd is not a session" {
+    try std.testing.expect(!isSessionProcess(.{ .comm = "bash", .parent = "sshd", .known_session = true }));
+}

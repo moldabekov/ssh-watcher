@@ -127,6 +127,8 @@ fn addExe(
     if (os_tag == .linux) {
         exe.root_module.linkSystemLibrary("libsystemd", .{});
         exe.root_module.linkSystemLibrary("bpf", .{});
+        // Unit tests import the probe's pure-C helpers (bpf/sshd_process.h)
+        exe.root_module.addIncludePath(b.path("bpf"));
     } else if (os_tag == .macos) {
         exe.root_module.linkSystemLibrary("bsm", .{});
         // Zig 0.15.2 does not auto-discover macOS SDK library paths
