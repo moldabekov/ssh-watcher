@@ -11,6 +11,8 @@ permissions:
 env:
   ZIG_VERSION: "0.15.2"
   ELOGIND_VERSION: "255.22"
+  # Alpine's musl patches for exactly that elogind version. Bump together.
+  ALPINE_APORTS_COMMIT: "9416a13b598ab7034389706331a4e04e260fd8d0"
   LIBBPF_VERSION: "v1.7.0"
   UPX_VERSION: "5.1.1"
   # Opt into Node 24 runtime for all JS actions (including transitive
@@ -62,13 +64,13 @@ jobs:
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: /tmp/musl-sysroot
-          key: musl-alpine-elogind-${{ env.ELOGIND_VERSION }}-${{ env.LIBBPF_VERSION }}-v32
+          key: musl-alpine-elogind-${{ env.ELOGIND_VERSION }}-${{ env.LIBBPF_VERSION }}-v33
 
       - name: Build musl sysroot
         if: steps.cache-sysroot.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          set -ex
+          set -exo pipefail
           SYSROOT=/tmp/musl-sysroot
           mkdir -p "$SYSROOT"/{lib,include}
 
@@ -86,14 +88,16 @@ jobs:
           cd -
 
           # --- elogind (provides libsystemd-compatible API, musl-native) ---
-          # Use Alpine's version + their musl compatibility patches
-          ALPINE_APORTS="https://gitlab.alpinelinux.org/alpine/aports/-/raw/master/community/elogind"
+          # Use Alpine's musl compatibility patches, pinned so that a change
+          # upstream cannot break this build
+          ALPINE_APORTS="https://raw.githubusercontent.com/alpinelinux/aports/$ALPINE_APORTS_COMMIT/community/elogind"
           git clone --depth=1 -b "V$ELOGIND_VERSION" https://github.com/elogind/elogind /tmp/elogind
           cd /tmp/elogind
           # Apply ALL Alpine musl patches
-          for patch_file in $(curl -sL "$ALPINE_APORTS/APKBUILD" | grep '^\t0' | tr -d '\t'); do
+          patches=$(curl -fsSL --retry 5 "$ALPINE_APORTS/APKBUILD" | grep '^\t0' | tr -d '\t')
+          for patch_file in $patches; do
             echo "Applying $patch_file"
-            curl -sL "$ALPINE_APORTS/$patch_file" | patch -p1 || true
+            curl -fsSL --retry 5 "$ALPINE_APORTS/$patch_file" | patch -p1
           done
           LDFLAGS="-lintl" meson setup build \
             --default-library=static \
@@ -111,6 +115,9 @@ jobs:
           echo "=== elogind objects: $(ls -a *.o .*.o 2>/dev/null | wc -l) ==="
           ar rcs "$SYSROOT/lib/libelogind.a" *.o .*.o
           cd /tmp/elogind
+          # Compile errors are tolerated above, so make sure the API we link
+          # against is really there before this sysroot gets cached
+          nm "$SYSROOT/lib/libelogind.a" 2>/dev/null | grep ' T sd_journal_open$'
           cp "$SYSROOT/lib/libelogind.a" "$SYSROOT/lib/libsystemd.a"
           ls -la "$SYSROOT/lib/"*.a
           # elogind's headers are sd-journal compatible
@@ -128,7 +135,7 @@ jobs:
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: /tmp/musl-sysroot
-          key: musl-alpine-elogind-${{ env.ELOGIND_VERSION }}-${{ env.LIBBPF_VERSION }}-v32
+          key: musl-alpine-elogind-${{ env.ELOGIND_VERSION }}-${{ env.LIBBPF_VERSION }}-v33
 
       - name: Build ssh-watcher (fully static)
         run: zig build release-static -Dmusl-sysroot=/tmp/musl-sysroot
@@ -194,7 +201,9 @@ jobs:
 
   build-macos:
     name: macOS build (x86_64 + aarch64)
-    runs-on: macos-latest
+    # Zig 0.15.2 cannot link against the macOS 26.4+ SDK that macos-latest now
+    # ships (https://codeberg.org/ziglang/zig/pulls/31673)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
