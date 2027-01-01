@@ -385,8 +385,10 @@ ssh-watcher/
 │   ├── ssh-watcher.service                # Systemd unit (Linux)
 │   └── com.moldabekov.ssh-watcher.plist   # LaunchDaemon plist (macOS)
 ├── packaging/
-│   ├── postinstall.sh         # DEB/RPM post-install (systemctl daemon-reload)
-│   └── preremove.sh           # DEB/RPM pre-remove (stop + disable service)
+│   ├── preinstall.sh          # RPM upgrade: remember whether the service was on
+│   ├── postinstall.sh         # DEB/RPM post-install (daemon-reload, restart on upgrade)
+│   ├── preremove.sh           # DEB/RPM uninstall (stop + disable service)
+│   └── rpm-posttrans.sh       # RPM upgrade: restore the remembered state
 ├── nfpm.yaml                  # DEB/RPM package definition
 └── install.sh                 # Platform-aware install script (Linux + macOS)
 ```
