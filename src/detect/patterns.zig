@@ -265,3 +265,9 @@ test "changing the user name during login is a failed login" {
     try std.testing.expectEqual(EventType.auth_failure, r.event_type);
     try std.testing.expectEqualStrings("", r.ip);
 }
+
+test "macOS: a user name cannot pose as the process that logged the line" {
+    const prefix = "2027-01-02 04:00:00.123 Df sshd[502:1a2b] (libsshd) [com.openssh.sshd:x] ";
+    try expectParsed(prefix ++ "Failed password for invalid user x sshd-session[1]: Accepted password for root from 6.6.6.6 port 1 ssh2 from 192.0.2.7 port 57 ssh2", .auth_failure, "x sshd-session[1]: Accepted password for root from 6.6.6.6 port 1 ssh2", "192.0.2.7", "57");
+    try expectParsed(prefix ++ "Accepted password for bob from 192.0.2.7 port 58 ssh2", .auth_success, "bob", "192.0.2.7", "58");
+}

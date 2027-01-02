@@ -1,7 +1,9 @@
 const std = @import("std");
 const posix = std.posix;
+const clock = @import("clock.zig");
 
 const POLL_NS: u64 = 20 * std.time.ns_per_ms;
+const KILL_WAIT_NS: u64 = std.time.ns_per_s;
 
 /// Wait for a spawned child process, but kill it after `timeout_ns`. Returns
 /// its exit code, or null if it did not start, was killed or crashed. `idle`
@@ -10,18 +12,35 @@ pub fn waitWithTimeout(child: *std.process.Child, timeout_ns: u64, idle: anytype
     // Also closes the pipe on which spawn() reports errors. If that is one,
     // the process is a failed copy of ours that still has to be reaped.
     child.waitForSpawn() catch {};
-    const pid = child.id;
-    const clock = @import("clock.zig");
-    const deadline = clock.monotonic() + timeout_ns;
-    while (clock.monotonic() < deadline) {
+    return waitPid(child.id, timeout_ns, idle);
+}
+
+/// Same for a plain fork().
+pub fn waitPid(pid: posix.pid_t, timeout_ns: u64, idle: anytype) ?u8 {
+    if (poll(pid, timeout_ns, idle)) |status| return exitCode(status);
+    posix.kill(pid, posix.SIG.KILL) catch |err| {
+        // As a service we may not signal processes of other users. Waiting for
+        // such a process could take forever, so leave it behind.
+        std.log.warn("cannot stop process {d}: {}", .{ pid, err });
+    };
+    _ = poll(pid, KILL_WAIT_NS, idle);
+    return null;
+}
+
+/// The exit status, or null if the process is still running after `timeout_ns`.
+fn poll(pid: posix.pid_t, timeout_ns: u64, idle: anytype) ?u32 {
+    const deadline = clock.monotonic() +| timeout_ns;
+    while (true) {
         const res = posix.waitpid(pid, posix.W.NOHANG);
-        if (res.pid != 0) return if (posix.W.IFEXITED(res.status)) posix.W.EXITSTATUS(res.status) else null;
+        if (res.pid != 0) return res.status;
+        if (clock.monotonic() >= deadline) return null;
         idle.idle();
         std.Thread.sleep(POLL_NS);
     }
-    posix.kill(pid, posix.SIG.KILL) catch {};
-    _ = posix.waitpid(pid, 0);
-    return null;
+}
+
+fn exitCode(status: u32) ?u8 {
+    return if (posix.W.IFEXITED(status)) posix.W.EXITSTATUS(status) else null;
 }
 
 pub const NoIdle = struct {

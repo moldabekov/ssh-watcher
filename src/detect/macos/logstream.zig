@@ -101,26 +101,6 @@ fn spawnAndRead(ctx: *Context, events: *LogEvents) !void {
 }
 
 fn processLine(events: *LogEvents, line: []const u8) void {
-    // Strip macOS `log stream` timestamp prefix by locating the sshd marker.
-    // macOS sshd emits `sshd[PID]`; OpenSSH 9.8+ on some platforms emits
-    // `sshd-session[PID]` instead. Require a preceding space so a username
-    // like "sshd" can't masquerade as a process marker in the middle of
-    // a log line.
-    const marker = findSshdMarker(line) orelse return events.ctx.parseMiss();
-    events.handle(patterns.parseLine(line[marker..]), null);
-}
-
-fn findSshdMarker(line: []const u8) ?usize {
-    // Match "sshd-session[" or "sshd[" only when preceded by whitespace
-    // (or at buffer start) so an attacker can't spoof the marker via a
-    // username/message that happens to contain "sshd[".
-    const markers = [_][]const u8{ "sshd-session[", "sshd[" };
-    for (markers) |needle| {
-        var search_start: usize = 0;
-        while (std.mem.indexOfPos(u8, line, search_start, needle)) |pos| {
-            if (pos == 0 or line[pos - 1] == ' ' or line[pos - 1] == '\t') return pos;
-            search_start = pos + 1;
-        }
-    }
-    return null;
+    // "<date> <time> <type> sshd[<pid>:<tid>] (<library>) [<subsystem>] <message>"
+    events.handle(patterns.parseLine(line), null);
 }

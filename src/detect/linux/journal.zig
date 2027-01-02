@@ -1,5 +1,6 @@
 const std = @import("std");
 const Context = @import("../backend.zig").Context;
+const EventType = @import("../../event.zig").EventType;
 const patterns = @import("../patterns.zig");
 const LogEvents = @import("../log_events.zig").LogEvents;
 
@@ -25,7 +26,11 @@ pub fn run(ctx: *Context) !void {
     // Seek to tail — only process new messages
     if (c.sd_journal_seek_tail(journal) < 0)
         return error.Unexpected;
-    _ = c.sd_journal_previous(journal);
+    if (c.sd_journal_previous(journal) == 0) {
+        // No sshd message yet (new system). From the tail, libsystemd would
+        // never get to the first one; from the head it does.
+        if (c.sd_journal_seek_head(journal) < 0) return error.Unexpected;
+    }
 
     while (!ctx.stopped()) {
         const wait_rc = c.sd_journal_wait(journal, 1000 * 1000);
@@ -33,26 +38,45 @@ pub fn run(ctx: *Context) !void {
         if (wait_rc == c.SD_JOURNAL_NOP) continue;
 
         while (c.sd_journal_next(journal) > 0) {
+            // The message last: reading another field may invalidate it
+            const uid = numberField(journal, "_UID");
+            const pid = numberField(journal, "_PID");
             var msg_data: [*c]const u8 = undefined;
             var msg_len: usize = 0;
             if (c.sd_journal_get_data(journal, "MESSAGE", @ptrCast(&msg_data), &msg_len) < 0) continue;
+            if (msg_len < "MESSAGE=".len) continue;
 
-            // Extract PID from _PID journal field
-            var pid_data: [*c]const u8 = undefined;
-            var pid_len: usize = 0;
-            var pid: u32 = 0;
-            if (c.sd_journal_get_data(journal, "_PID", @ptrCast(&pid_data), &pid_len) >= 0) {
-                const pid_full = pid_data[0..pid_len];
-                if (std.mem.indexOf(u8, pid_full, "=")) |eq| {
-                    pid = std.fmt.parseInt(u32, pid_full[eq + 1 ..], 10) catch 0;
-                }
+            const parsed = patterns.parseMessage(msg_data["MESSAGE=".len..msg_len]);
+            if (parsed) |result| {
+                // Anyone can name a program "sshd" and write to the journal
+                if (!trusted(result.event_type, uid)) continue;
             }
-
-            // MESSAGE=<actual message>
-            const msg_full = msg_data[0..msg_len];
-            if (std.mem.indexOf(u8, msg_full, "=")) |eq_pos| {
-                events.handle(patterns.parseMessage(msg_full[eq_pos + 1 ..]), if (pid != 0) pid else null);
-            }
+            events.handle(parsed, pid);
         }
     }
+}
+
+/// Login results are logged by the root-owned part of sshd. The end of a
+/// session is logged by the part that runs as the user who logged in.
+fn trusted(event_type: EventType, uid: ?u32) bool {
+    return switch (event_type) {
+        .auth_success, .auth_failure => uid == 0,
+        .connection, .disconnect => uid != null,
+    };
+}
+
+/// A field that journald itself adds ("_..."), which a program cannot fake.
+fn numberField(journal: ?*c.sd_journal, comptime name: [:0]const u8) ?u32 {
+    var data: [*c]const u8 = undefined;
+    var len: usize = 0;
+    if (c.sd_journal_get_data(journal, name, @ptrCast(&data), &len) < 0) return null;
+    if (len <= name.len + 1) return null;
+    return std.fmt.parseInt(u32, data[name.len + 1 .. len], 10) catch null;
+}
+
+test "login results are trusted only from root" {
+    try std.testing.expect(trusted(.auth_success, 0));
+    try std.testing.expect(!trusted(.auth_success, 1000));
+    try std.testing.expect(!trusted(.auth_failure, null));
+    try std.testing.expect(trusted(.disconnect, 1000));
 }

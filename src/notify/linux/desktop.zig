@@ -12,6 +12,8 @@ const child_process = @import("../../child.zig");
 
 const c = @cImport({ @cInclude("pwd.h"); });
 
+const SEND_TIMEOUT_NS: u64 = 5 * std.time.ns_per_s;
+
 pub fn run(ctx: *sink.SinkContext) void {
     // Probe once at startup — if no notification path works, disable silently
     if (!probeNotifications()) {
@@ -26,14 +28,14 @@ pub fn run(ctx: *sink.SinkContext) void {
         queue.collect(clock.monotonic());
         if (queue.pop()) |ev| {
             if (!cooldown.allows(ctx.config, &ev, clock.monotonic())) continue;
-            sendNotification(ctx.config, &ev);
+            sendNotification(ctx.config, &ev, &queue);
             cooldown.shown(clock.monotonic());
         } else {
             std.Thread.sleep(50 * std.time.ns_per_ms);
         }
     }
     queue.collectRest(clock.monotonic());
-    while (queue.popForShutdown()) |ev| sendNotification(ctx.config, &ev);
+    while (queue.popForShutdown()) |ev| sendNotification(ctx.config, &ev, &queue);
 }
 
 /// Check if any user has a D-Bus session bus socket.
@@ -55,7 +57,7 @@ fn probeNotifications() bool {
     return false;
 }
 
-fn sendNotification(config: *const Config, ev: *const SSHEvent) void {
+fn sendNotification(config: *const Config, ev: *const SSHEvent, queue: *alerts.AlertQueue) void {
     var title_buf: [256]u8 = undefined;
     var body_buf: [512]u8 = undefined;
     const title = template.expand(config.title_template, ev, &title_buf) catch "SSH Event";
@@ -64,10 +66,11 @@ fn sendNotification(config: *const Config, ev: *const SSHEvent) void {
     else
         template.expand(config.body_template, ev, &body_buf)) catch "unknown";
     const urgency = urgencyByte(config, ev.event_type);
-    sendToSessions(title, body, urgency);
+    sendToSessions(title, body, urgency, queue);
 }
 
-fn sendToSessions(title: []const u8, body: []const u8, urgency: u8) void {
+/// `queue` keeps collecting while a desktop is slow to respond.
+fn sendToSessions(title: []const u8, body: []const u8, urgency: u8, queue: *alerts.AlertQueue) void {
     const our_uid = std.os.linux.getuid();
     var dir = std.fs.openDirAbsolute("/run/user", .{ .iterate = true }) catch return;
     defer dir.close();
@@ -87,12 +90,12 @@ fn sendToSessions(title: []const u8, body: []const u8, urgency: u8) void {
                 continue;
             }
         } else {
-            if (sendViaDbusFork(addr, uid, title, body, urgency)) {
+            if (sendViaDbusFork(addr, uid, title, body, urgency, queue)) {
                 std.log.debug("desktop: sent via dbus-fork (uid={d})\n", .{uid});
                 continue;
             }
             std.log.debug("desktop: fork failed, falling back to notify-send (uid={d})\n", .{uid});
-            notifySendFallback(title, body, urgency, uid, entry.name);
+            notifySendFallback(title, body, urgency, uid, entry.name, queue);
         }
     }
 }
@@ -107,7 +110,7 @@ fn sendViaDbus(addr: []const u8, title: []const u8, body: []const u8, urgency: u
 
 /// Fork a child, drop to target UID, send via D-Bus as that user.
 /// Safe after fork: dbus.Connection uses only stack buffers and syscalls.
-fn sendViaDbusFork(addr: []const u8, target_uid: std.posix.uid_t, title: []const u8, body: []const u8, urgency: u8) bool {
+fn sendViaDbusFork(addr: []const u8, target_uid: std.posix.uid_t, title: []const u8, body: []const u8, urgency: u8, queue: *alerts.AlertQueue) bool {
     // Resolve target user's actual GID before forking
     const pw = c.getpwuid(target_uid);
     const target_gid: std.posix.uid_t = if (pw != null) pw.*.pw_gid else target_uid;
@@ -130,13 +133,11 @@ fn sendViaDbusFork(addr: []const u8, target_uid: std.posix.uid_t, title: []const
         conn.close();
         std.posix.exit(0);
     }
-    // Parent — wait for child, check exit status
-    const res = std.posix.waitpid(pid, 0);
-    // WIFEXITED && WEXITSTATUS == 0
-    return (res.status & 0x7f) == 0 and (res.status >> 8) == 0;
+    // Parent
+    return child_process.waitPid(pid, SEND_TIMEOUT_NS, queue) == 0;
 }
 
-fn notifySendFallback(title: []const u8, body: []const u8, urgency: u8, target_uid: std.posix.uid_t, uid_name: []const u8) void {
+fn notifySendFallback(title: []const u8, body: []const u8, urgency: u8, target_uid: std.posix.uid_t, uid_name: []const u8, queue: *alerts.AlertQueue) void {
     const u_str: []const u8 = if (urgency == 0) "low" else if (urgency == 2) "critical" else "normal";
 
     // Use `env` to inject DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR
@@ -147,7 +148,8 @@ fn notifySendFallback(title: []const u8, body: []const u8, urgency: u8, target_u
     const xdg_arg = std.fmt.bufPrint(&xdg_env, "XDG_RUNTIME_DIR=/run/user/{s}", .{uid_name}) catch return;
 
     var child = std.process.Child.init(
-        &.{ "env", bus_arg, xdg_arg, "notify-send", "-a", "ssh-watcher", "-u", u_str, title, body },
+        // `timeout` because as a service we may not stop another user's process
+        &.{ "env", bus_arg, xdg_arg, "timeout", "-k", "1", "3", "notify-send", "-a", "ssh-watcher", "-u", u_str, title, body },
         std.heap.page_allocator,
     );
     child.stdin_behavior = .Ignore;
@@ -158,7 +160,7 @@ fn notifySendFallback(title: []const u8, body: []const u8, urgency: u8, target_u
     child.gid = if (fallback_pw != null) fallback_pw.*.pw_gid else target_uid;
 
     child.spawn() catch return;
-    _ = child_process.waitWithTimeout(&child, 3 * std.time.ns_per_s, child_process.NoIdle{});
+    _ = child_process.waitWithTimeout(&child, SEND_TIMEOUT_NS, queue);
 }
 
 fn urgencyByte(config: *const Config, et: EventType) u8 {

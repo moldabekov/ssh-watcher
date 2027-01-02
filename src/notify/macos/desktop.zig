@@ -60,7 +60,7 @@ pub fn run(ctx: *sink.SinkContext) void {
         queue.collect(clock.monotonic());
         if (queue.pop()) |ev| {
             if (!cooldown.allows(ctx.config, &ev, clock.monotonic())) continue;
-            sendNotification(ctx.config, &ev);
+            sendNotification(ctx.config, &ev, &queue);
             cooldown.shown(clock.monotonic());
         } else {
             std.Thread.sleep(50 * std.time.ns_per_ms);
@@ -68,7 +68,7 @@ pub fn run(ctx: *sink.SinkContext) void {
     }
     if (!ready) return;
     queue.collectRest(clock.monotonic());
-    while (queue.popForShutdown()) |ev| sendNotification(ctx.config, &ev);
+    while (queue.popForShutdown()) |ev| sendNotification(ctx.config, &ev, &queue);
 }
 
 /// Probe once at startup: run `osascript -e "return 1"` and check exit status.
@@ -90,7 +90,8 @@ fn probeOsascript() bool {
     return code == 0;
 }
 
-fn sendNotification(config: *const Config, ev: *const SSHEvent) void {
+/// `queue` keeps collecting while osascript is slow to respond.
+fn sendNotification(config: *const Config, ev: *const SSHEvent, queue: *alerts.AlertQueue) void {
     var title_buf: [256]u8 = undefined;
     var body_buf: [512]u8 = undefined;
     const title = template.expand(config.title_template, ev, &title_buf) catch "SSH Event";
@@ -121,7 +122,7 @@ fn sendNotification(config: *const Config, ev: *const SSHEvent) void {
     child.stderr_behavior = .Ignore;
     child.spawn() catch return;
 
-    const code = child_process.waitWithTimeout(&child, OSASCRIPT_TIMEOUT_NS, child_process.NoIdle{}) orelse {
+    const code = child_process.waitWithTimeout(&child, OSASCRIPT_TIMEOUT_NS, queue) orelse {
         std.log.debug("desktop: osascript crashed or took longer than {d}ns", .{OSASCRIPT_TIMEOUT_NS});
         return;
     };

@@ -1,6 +1,7 @@
 const std = @import("std");
 const SSHEvent = @import("../event.zig").SSHEvent;
 const Config = @import("../config.zig").Config;
+const clock = @import("../clock.zig");
 const sink = @import("sink.zig");
 
 const WINDOW_NS: u64 = 60 * std.time.ns_per_s;
@@ -150,6 +151,11 @@ pub const AlertQueue = struct {
 
     pub fn collect(self: *AlertQueue, now_ns: u64) void {
         while (self.source.next(now_ns)) |ev| self.add(ev);
+    }
+
+    /// For waiting loops: keep collecting while something else takes time.
+    pub fn idle(self: *AlertQueue) void {
+        self.collect(clock.monotonic());
     }
 
     /// Last call before shutdown: includes failed logins counted so far.
