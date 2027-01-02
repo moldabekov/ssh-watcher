@@ -16,43 +16,44 @@ const c = @cImport({
 pub const JOURNALCTL = "/usr/bin/journalctl";
 
 pub fn run(ctx: *Context) !void {
-    var reader = Reader{ .events = .{ .ctx = ctx, .backend = .journal }, .started_s = std.time.timestamp() };
+    var reader = Reader{ .events = .{ .ctx = ctx, .backend = .journal }, .started_us = std.time.microTimestamp() };
     return follow.run("journal", ctx, &reader);
 }
 
 const Reader = struct {
     events: LogEvents,
-    started_s: i64,
-    runs: u32 = 0,
+    started_us: i64,
     /// Position of the last entry read, to continue from there.
     cursor_buf: [512]u8 = undefined,
     cursor_len: usize = 0,
     start_arg_buf: [600]u8 = undefined,
     args: [9][]const u8 = undefined,
 
-    /// The first time only new entries. If journalctl ended unexpectedly, also
-    /// what was logged in the meantime.
+    /// Everything since we started, or after the last entry read if journalctl
+    /// ended unexpectedly. Not --lines=0, which seems made for this: it skips
+    /// the first messages if the journal has no matching entry yet, and with
+    /// systemd 252 (Debian 12) even the login after that.
     pub fn command(self: *Reader) []const []const u8 {
-        const first = self.runs == 0;
-        self.runs +|= 1;
         const start_arg = (if (self.cursor_len > 0)
             std.fmt.bufPrint(&self.start_arg_buf, "--after-cursor={s}", .{self.cursor_buf[0..self.cursor_len]})
         else
-            std.fmt.bufPrint(&self.start_arg_buf, "--since=@{d}", .{self.started_s})) catch "--lines=0";
+            std.fmt.bufPrint(&self.start_arg_buf, "--since=@{d}", .{@divFloor(self.started_us, std.time.us_per_s)})) catch unreachable;
         self.args = .{
             JOURNALCTL,
             "--follow",
-            if (first) "--lines=0" else "--no-tail",
-            if (first) "--quiet" else start_arg,
+            "--no-tail",
+            start_arg,
             "--quiet",
             "--output=json",
             "--output-fields=MESSAGE,_UID,_PID",
-            // Match the process, not the unit: disconnect messages come from
-            // per-session scopes (session-N.scope). sshd-session exists since
-            // OpenSSH 9.8; before, sshd itself logs everything. Matches on the
-            // same field are alternatives.
-            "_COMM=sshd-session",
-            "_COMM=sshd",
+            // Match the name sshd logs under, not the unit: disconnect messages
+            // come from per-session scopes (session-N.scope). Nor _COMM: for the
+            // last message of a session, journald is often too late to look the
+            // process up. Both can be faked; trusted() deals with that.
+            // sshd-session exists since OpenSSH 9.8; before, sshd itself logs
+            // everything. Matches on the same field are alternatives.
+            "SYSLOG_IDENTIFIER=sshd-session",
+            "SYSLOG_IDENTIFIER=sshd",
         };
         return &self.args;
     }
@@ -65,11 +66,19 @@ const Reader = struct {
             @memcpy(self.cursor_buf[0..entry.cursor.len], entry.cursor);
             self.cursor_len = entry.cursor.len;
         }
+        if (self.isOld(entry)) return;
         const parsed = patterns.parseMessage(entry.message);
         if (parsed) |result| {
             if (!trusted(result.event_type, result.username, entry.uid)) return;
         }
         self.events.handle(parsed, entry.pid);
+    }
+
+    /// --since only knows whole seconds, so the first entries can be from just
+    /// before we started. Anything older means that the clock was set back.
+    fn isOld(self: *const Reader, entry: Entry) bool {
+        const time = entry.time_us orelse return false;
+        return time < self.started_us and time >= self.started_us - std.time.us_per_s;
     }
 };
 
@@ -77,12 +86,14 @@ const Reader = struct {
 const Entry = struct {
     message: []const u8,
     cursor: []const u8,
+    time_us: ?i64,
     uid: ?u32,
     pid: ?u32,
 
     fn parse(allocator: std.mem.Allocator, text: []const u8) !Entry {
         const Fields = struct {
             __CURSOR: std.json.Value = .null,
+            __REALTIME_TIMESTAMP: std.json.Value = .null,
             MESSAGE: std.json.Value = .null,
             _UID: std.json.Value = .null,
             _PID: std.json.Value = .null,
@@ -95,8 +106,9 @@ const Entry = struct {
             // Anything but a string is binary or repeated: not from sshd
             .message = string(fields.MESSAGE) orelse return error.NoMessage,
             .cursor = string(fields.__CURSOR) orelse "",
-            .uid = number(fields._UID),
-            .pid = number(fields._PID),
+            .time_us = number(i64, fields.__REALTIME_TIMESTAMP),
+            .uid = number(u32, fields._UID),
+            .pid = number(u32, fields._PID),
         };
     }
 
@@ -104,12 +116,12 @@ const Entry = struct {
         return if (value == .string) value.string else null;
     }
 
-    fn number(value: std.json.Value) ?u32 {
-        return std.fmt.parseInt(u32, string(value) orelse return null, 10) catch null;
+    fn number(comptime T: type, value: std.json.Value) ?T {
+        return std.fmt.parseInt(T, string(value) orelse return null, 10) catch null;
     }
 };
 
-/// Anyone can name a program "sshd" and write to the journal. Login results are
+/// Anyone can write to the journal under the name "sshd". Login results are
 /// logged by the root-owned part of sshd, the end of a session by the part that
 /// runs as the user who logged in. So others can only end their own session.
 fn trusted(event_type: EventType, username: []const u8, uid: ?u32) bool {
@@ -161,10 +173,11 @@ fn testParse(text: []const u8) !Entry {
 
 test "journal entry" {
     const entry = try testParse(
-        \\{"__CURSOR":"s=b","_UID":"0","_PID":"274","MESSAGE":"Accepted password for \"bob\" from ::1 port 2 ssh2","__SEQNUM":"3"}
+        \\{"__CURSOR":"s=b","__REALTIME_TIMESTAMP":"1798860063000322","_UID":"0","_PID":"274","MESSAGE":"Accepted password for \"bob\" from ::1 port 2 ssh2","__SEQNUM":"3"}
     );
     try std.testing.expectEqualStrings("Accepted password for \"bob\" from ::1 port 2 ssh2", entry.message);
     try std.testing.expectEqualStrings("s=b", entry.cursor);
+    try std.testing.expectEqual(1798860063000322, entry.time_us.?);
     try std.testing.expectEqual(0, entry.uid.?);
     try std.testing.expectEqual(274, entry.pid.?);
 }
@@ -198,14 +211,23 @@ test "nobody can end the session of someone else" {
     try std.testing.expect(trusted(.disconnect, std.mem.span(me.*.pw_name), std.os.linux.getuid()));
 }
 
-test "after a restart, journalctl continues where it ended" {
-    var reader = Reader{ .events = undefined, .started_s = 1700000000 };
-    try expectArg(&reader, "--lines=0");
-    try expectArg(&reader, "--since=@1700000000"); // nothing read so far
+test "journalctl starts now and continues where it ended" {
+    var reader = Reader{ .events = undefined, .started_us = 1700000000_500000 };
+    try expectArg(&reader, "--since=@1700000000");
     @memcpy(reader.cursor_buf[0..3], "s=b");
     reader.cursor_len = 3;
     try expectArg(&reader, "--after-cursor=s=b");
     try expectArg(&reader, "--no-tail");
+}
+
+test "entries from just before the start are skipped" {
+    const reader = Reader{ .events = undefined, .started_us = 1700000000_500000 };
+    var entry = Entry{ .message = "", .cursor = "", .time_us = 1700000000_400000, .uid = 0, .pid = 1 };
+    try std.testing.expect(reader.isOld(entry));
+    entry.time_us = 1700000000_500000;
+    try std.testing.expect(!reader.isOld(entry));
+    entry.time_us = 1699990000_000000; // the clock was set back
+    try std.testing.expect(!reader.isOld(entry));
 }
 
 fn expectArg(reader: *Reader, wanted: []const u8) !void {

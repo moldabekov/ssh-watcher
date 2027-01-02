@@ -35,7 +35,8 @@ detects() { # label
     sleep 2
     seen=$(cat "$events" 2>/dev/null | wc -l)
     check "$1: service is running" is active
-    login /root/good alice >/dev/null 2>&1
+    # Not about ssh-watcher, but without it the next checks mean nothing
+    check "$1: (SSH login works)" login /root/good alice
     check "$1: login is detected" logged auth_success alice
     check "$1: end of the session is detected" logged disconnect alice
     login /root/bad intruder >/dev/null 2>&1
@@ -92,5 +93,7 @@ check "removed: service is stopped" not_running
 if [ "$failures" != 0 ]; then
     echo "  --- last messages of the service"
     journalctl -u ssh-watcher -o cat --no-pager | tail -15 | sed 's/^/  | /'
+    echo "  --- last messages of sshd"
+    journalctl _COMM=sshd + _COMM=sshd-session + _COMM=unix_chkpwd -o cat --no-pager | tail -15 | sed 's/^/  | /'
     exit 1
 fi
