@@ -295,6 +295,14 @@ jobs:
         with:
           name: ssh-watcher-packages
           path: packages
+      # The profile is meant for the host, but applies to containers, too. In
+      # RHEL-like ones it keeps PAM from looking up users, so nobody can log in.
+      - name: Keep AppArmor out of the containers' PAM
+        run: |
+          if [ -f /etc/apparmor.d/unix-chkpwd ]; then
+            sudo apparmor_parser --remove /etc/apparmor.d/unix-chkpwd
+          fi
+
       - name: Install, log in, upgrade, remove
         env:
           ENGINE: docker
@@ -308,6 +316,10 @@ jobs:
             ../packaging/test/run.sh "$IMAGE" "$package" || failed=1
           done
           exit $failed
+
+      - name: Show AppArmor denials
+        if: failure()
+        run: sudo dmesg | grep -i 'apparmor="DENIED"' | tail -20 || true
 
   release:
     name: Create release

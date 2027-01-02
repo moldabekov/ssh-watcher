@@ -8,6 +8,7 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 const RESPAWN_DELAY_NS = 5 * std.time.ns_per_s;
 const STABLE_RUN_NS = 60 * std.time.ns_per_s;
 const POLL_TIMEOUT_MS = 500;
+const STOP_GRACE_NS = 300 * std.time.ns_per_ms;
 /// The journal as JSON needs more than the message: up to 6 bytes per
 /// character, plus the other fields.
 const MAX_LINE = 16 * 1024;
@@ -23,6 +24,10 @@ pub fn run(comptime name: []const u8, ctx: *Context, handler: anytype) !void {
         const argv = handler.command();
         readLines(name, argv, ctx, handler) catch |err| {
             const ran = clock.monotonic() - start;
+            // When the service is stopped, systemd ends the command as well,
+            // maybe a moment before we notice. That is no error.
+            std.Thread.sleep(STOP_GRACE_NS);
+            if (ctx.stopped()) return;
             std.log.err("{s}: {s} ended after {d}s: {}", .{ name, argv[0], ran / std.time.ns_per_s, err });
             // It worked for a while: do not let rare hiccups add up
             failures = if (ran > STABLE_RUN_NS) 0 else failures + 1;
