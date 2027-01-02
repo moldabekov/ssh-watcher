@@ -25,7 +25,7 @@ const webhook = @import("notify/webhook.zig");
 const alerts = @import("notify/alerts.zig");
 const sink_mod = @import("notify/sink.zig");
 
-const VERSION = "0.6.3";
+const VERSION = "0.6.4";
 const SYSTEM_CONFIG = "/etc/ssh-watcher/config.toml";
 
 var should_stop = std.atomic.Value(bool).init(false);

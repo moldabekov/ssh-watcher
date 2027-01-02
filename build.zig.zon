@@ -1,6 +1,6 @@
 .{
     .name = .ssh_watcher,
-    .version = "0.6.3",
+    .version = "0.6.4",
     .fingerprint = 0x55674081d68a5d6c,
     .minimum_zig_version = "0.15.2",
     .dependencies = .{},
