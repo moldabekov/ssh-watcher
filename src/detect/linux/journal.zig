@@ -116,11 +116,16 @@ fn trusted(event_type: EventType, username: []const u8, uid: ?u32) bool {
     const from = uid orelse return false;
     if (from == 0) return true;
     if (event_type != .disconnect or username.len == 0) return false;
-    return switch (lookUp(username)) {
-        .uid => |owner| from == owner,
-        // The static build only knows users from /etc/passwd, not from LDAP
-        // and the like. Their sessions do end, so give them the benefit.
-        .unknown => builtin.abi.isMusl(),
+    return mayEndSession(from, lookUp(username), isKnown(from), builtin.abi.isMusl());
+}
+
+/// The static build only knows users from /etc/passwd, not from LDAP and the
+/// like. Their sessions do end, so accept an unknown name there, but only from
+/// a sender who is just as unknown.
+fn mayEndSession(sender: u32, named: User, sender_is_known: bool, only_local_users: bool) bool {
+    return switch (named) {
+        .uid => |owner| sender == owner,
+        .unknown => only_local_users and !sender_is_known,
         .failed => false,
     };
 }
@@ -135,6 +140,15 @@ fn lookUp(username: []const u8) User {
     var strings: [16 * 1024]u8 = undefined;
     if (c.getpwnam_r(name.ptr, &entry, &strings, strings.len, &found) != 0) return .failed;
     return if (found) |user| .{ .uid = user.pw_uid } else .unknown;
+}
+
+/// True also if the lookup fails: then the sender gets no benefit of the doubt.
+fn isKnown(uid: u32) bool {
+    var entry: c.struct_passwd = undefined;
+    var found: ?*c.struct_passwd = null;
+    var strings: [16 * 1024]u8 = undefined;
+    if (c.getpwuid_r(uid, &entry, &strings, strings.len, &found) != 0) return true;
+    return found != null;
 }
 
 fn testParse(text: []const u8) !Entry {
@@ -197,4 +211,12 @@ test "after a restart, journalctl continues where it ended" {
 fn expectArg(reader: *Reader, wanted: []const u8) !void {
     for (reader.command()) |arg| if (std.mem.eql(u8, arg, wanted)) return;
     return error.ArgumentMissing;
+}
+
+test "static build: unknown users may only be ended by unknown senders" {
+    try std.testing.expect(mayEndSession(70001, .unknown, false, true));
+    try std.testing.expect(!mayEndSession(1000, .unknown, true, true)); // local user
+    try std.testing.expect(!mayEndSession(70001, .unknown, false, false)); // not static
+    try std.testing.expect(!mayEndSession(70001, .{ .uid = 1000 }, false, true));
+    try std.testing.expect(isKnown(0));
 }

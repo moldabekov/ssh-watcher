@@ -38,6 +38,8 @@ const Unresponsive = struct {
 var unresponsive: Unresponsive = .{};
 
 const Delivery = enum { sent, failed, hung };
+/// Normally this takes milliseconds.
+const SLOW_NS = std.time.ns_per_s;
 
 pub fn run(ctx: *sink.SinkContext) void {
     // Probe once at startup — if no notification path works, disable silently
@@ -116,13 +118,16 @@ fn sendToSessions(title: []const u8, body: []const u8, urgency: u8, queue: *aler
             }
         } else {
             if (unresponsive.contains(uid, clock.monotonic())) continue;
+            const start = clock.monotonic();
             var delivery = sendViaDbusFork(addr, uid, title, body, urgency, queue);
             if (delivery == .failed) {
                 std.log.debug("desktop: fork failed, falling back to notify-send (uid={d})\n", .{uid});
                 delivery = notifySendFallback(title, body, urgency, uid, entry.name, queue);
             }
-            if (delivery == .hung) {
-                std.log.warn("desktop: no response from the session of uid {d}, skipping it for a minute", .{uid});
+            // Judge by the time it took, not by the result: a desktop could
+            // answer just before the limit every time
+            if (delivery == .hung or clock.monotonic() - start > SLOW_NS) {
+                std.log.warn("desktop: the session of uid {d} is slow or does not respond, skipping it for a minute", .{uid});
                 unresponsive.add(uid, clock.monotonic());
             }
         }
