@@ -1,22 +1,16 @@
 const std = @import("std");
 const posix = std.posix;
-const SSHEvent = @import("../../event.zig").SSHEvent;
 const Context = @import("../backend.zig").Context;
 const patterns = @import("../patterns.zig");
-const ip = @import("../ip.zig");
+const LogEvents = @import("../log_events.zig").LogEvents;
 
 const MAX_CONSECUTIVE_FAILURES = 3;
 const RESPAWN_DELAY_NS = 5 * std.time.ns_per_s;
 const STABLE_RUN_THRESHOLD_NS: i128 = 60 * std.time.ns_per_s;
 const POLL_TIMEOUT_MS = 500;
 
-pub fn run(ctx: *Context) void {
-    runImpl(ctx) catch |err| {
-        std.log.err("logstream backend: {}", .{err});
-    };
-}
-
-fn runImpl(ctx: *Context) !void {
+pub fn run(ctx: *Context) !void {
+    var events = LogEvents{ .ctx = ctx, .backend = .logstream };
     var failures: u8 = 0;
     while (failures < MAX_CONSECUTIVE_FAILURES and !ctx.stopped()) {
         if (failures > 0) {
@@ -26,7 +20,7 @@ fn runImpl(ctx: *Context) !void {
             std.Thread.sleep(RESPAWN_DELAY_NS);
         }
         const start_ns: i128 = std.time.nanoTimestamp();
-        spawnAndRead(ctx) catch |err| {
+        spawnAndRead(ctx, &events) catch |err| {
             const ran_ns = std.time.nanoTimestamp() - start_ns;
             std.log.err("logstream: child exited after {d}s: {}", .{
                 @divTrunc(ran_ns, std.time.ns_per_s), err,
@@ -45,6 +39,7 @@ fn runImpl(ctx: *Context) !void {
     }
     if (!ctx.stopped()) {
         std.log.err("logstream: giving up after {d} consecutive failures", .{failures});
+        return error.TooManyFailures;
     }
 }
 
@@ -52,7 +47,7 @@ fn runImpl(ctx: *Context) !void {
 // could otherwise replace `log`. /usr/bin/log is shipped with every macOS.
 const LOG_BIN = "/usr/bin/log";
 
-fn spawnAndRead(ctx: *Context) !void {
+fn spawnAndRead(ctx: *Context, events: *LogEvents) !void {
     var child = std.process.Child.init(
         &.{ LOG_BIN, "stream", "--process", "sshd", "--style", "compact", "--level", "info" },
         std.heap.page_allocator,
@@ -87,7 +82,7 @@ fn spawnAndRead(ctx: *Context) !void {
             for (read_buf[0..n]) |byte| {
                 if (byte == '\n') {
                     if (line_len > 0 and !truncated) {
-                        processLine(ctx, line_buf[0..line_len]);
+                        processLine(events, line_buf[0..line_len]);
                     }
                     line_len = 0;
                     truncated = false;
@@ -105,36 +100,14 @@ fn spawnAndRead(ctx: *Context) !void {
     }
 }
 
-fn processLine(ctx: *Context, line: []const u8) void {
+fn processLine(events: *LogEvents, line: []const u8) void {
     // Strip macOS `log stream` timestamp prefix by locating the sshd marker.
     // macOS sshd emits `sshd[PID]`; OpenSSH 9.8+ on some platforms emits
     // `sshd-session[PID]` instead. Require a preceding space so a username
     // like "sshd" can't masquerade as a process marker in the middle of
     // a log line.
-    const marker = findSshdMarker(line) orelse {
-        ctx.parseMiss();
-        return;
-    };
-    const sshd_line = line[marker..];
-
-    const result = patterns.parseLine(sshd_line) orelse {
-        ctx.parseMiss();
-        return;
-    };
-
-    var ev = SSHEvent{ .backend = .logstream };
-    ev.timestamp = @intCast(@max(@as(i128, 0), std.time.nanoTimestamp()));
-    ev.event_type = result.event_type;
-    ev.setUsername(result.username);
-    if (result.pid) |pid| {
-        ev.pid = pid;
-        ev.session_id = pid;
-    }
-    ip.parseIPInto(result.ip, &ev.source_ip);
-    if (result.port) |port_str| {
-        ev.source_port = std.fmt.parseInt(u16, port_str, 10) catch 0;
-    }
-    ctx.emit(ev);
+    const marker = findSshdMarker(line) orelse return events.ctx.parseMiss();
+    events.handle(patterns.parseLine(line[marker..]), null);
 }
 
 fn findSshdMarker(line: []const u8) ?usize {

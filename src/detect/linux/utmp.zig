@@ -26,13 +26,9 @@ const Utmp = extern struct {
     }
 };
 
-pub fn run(ctx: *Context) void {
-    runImpl(ctx) catch |err| {
-        std.log.err("utmp backend: {}", .{err});
-    };
-}
-
-fn runImpl(ctx: *Context) !void {
+pub fn run(ctx: *Context) !void {
+    // scan() skips a missing file, which would mean watching nothing
+    try std.fs.accessAbsolute("/var/run/utmp", .{});
     var known = std.AutoHashMap(u32, void).init(std.heap.page_allocator);
     defer known.deinit();
     scan(&known, ctx, true);

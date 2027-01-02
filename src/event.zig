@@ -62,6 +62,15 @@ pub const SSHEvent = struct {
     pid: u32 = 0,
     session_id: u64 = 0,
     backend: Backend = .journal,
+    /// Only on an alert that sums up several failed logins.
+    repeated: ?Repeated = null,
+
+    pub const Repeated = struct {
+        count: u32,
+        addresses: u32,
+        /// There were more addresses than could be counted.
+        more_addresses: bool,
+    };
 
     pub fn setIPv4(self: *SSHEvent, a: u8, b: u8, c_byte: u8, d: u8) void {
         self.source_ip = [_]u8{0} ** 16;
@@ -73,13 +82,31 @@ pub const SSHEvent = struct {
         self.source_ip[15] = d;
     }
 
-    pub fn ipv4Slice(self: *const SSHEvent) [4]u8 {
-        return .{ self.source_ip[12], self.source_ip[13], self.source_ip[14], self.source_ip[15] };
+    /// False while the client address is unknown (all zero, IPv4 or IPv6).
+    pub fn hasSourceIP(self: *const SSHEvent) bool {
+        const host = if (self.isIPv6()) self.source_ip[0..] else self.source_ip[12..];
+        return !std.mem.allEqual(u8, host, 0);
     }
 
+    /// IPv4 addresses are stored v4-mapped (::ffff:a.b.c.d). An event that
+    /// never got an address is all zero and counts as IPv4, i.e. 0.0.0.0.
+    pub fn isIPv6(self: *const SSHEvent) bool {
+        const v4_mapped_prefix = [_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff };
+        return !std.mem.startsWith(u8, &self.source_ip, &v4_mapped_prefix) and
+            !std.mem.allEqual(u8, &self.source_ip, 0);
+    }
+
+    /// `buf` must hold the longest IPv6 address (39 bytes).
     pub fn formatIP(self: *const SSHEvent, buf: []u8) ![]const u8 {
-        const ip = self.ipv4Slice();
-        return std.fmt.bufPrint(buf, "{}.{}.{}.{}", .{ ip[0], ip[1], ip[2], ip[3] });
+        const ip = &self.source_ip;
+        if (!self.isIPv6()) {
+            return std.fmt.bufPrint(buf, "{}.{}.{}.{}", .{ ip[12], ip[13], ip[14], ip[15] });
+        }
+        // std prints "[address]:port"; keep only the address
+        var full_buf: [64]u8 = undefined;
+        const full = try std.fmt.bufPrint(&full_buf, "{f}", .{std.net.Ip6Address.init(ip.*, 0, 0, 0)});
+        const end = std.mem.indexOfScalar(u8, full, ']') orelse return error.Unexpected;
+        return std.fmt.bufPrint(buf, "{s}", .{full[1..end]});
     }
 
     pub fn setUsername(self: *SSHEvent, name: []const u8) void {
@@ -119,4 +146,26 @@ test "SSHEvent username truncation" {
     const long_name = "a" ** 100;
     ev.setUsername(long_name);
     try std.testing.expectEqual(@as(usize, 63), ev.usernameSlice().len);
+}
+
+test "SSHEvent IPv6" {
+    var buf: [46]u8 = undefined;
+    var ev = SSHEvent{};
+    ev.source_ip = .{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5 };
+    try std.testing.expectEqualStrings("fd00::5", try ev.formatIP(&buf));
+    ev.source_ip = .{ 0x20, 0x01, 0x0d, 0xb8, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x66 };
+    try std.testing.expectEqualStrings("2001:db8:1111:2222:3333:4444:5555:6666", try ev.formatIP(&buf));
+}
+
+test "SSHEvent IPv6 loopback is not mistaken for IPv4" {
+    var buf: [46]u8 = undefined;
+    var ev = SSHEvent{};
+    ev.source_ip = [_]u8{0} ** 15 ++ [_]u8{1};
+    try std.testing.expectEqualStrings("::1", try ev.formatIP(&buf));
+}
+
+test "SSHEvent without an address prints 0.0.0.0" {
+    var buf: [46]u8 = undefined;
+    const ev = SSHEvent{};
+    try std.testing.expectEqualStrings("0.0.0.0", try ev.formatIP(&buf));
 }

@@ -18,16 +18,11 @@ const config_mod = @import("config.zig");
 const Config = config_mod.Config;
 const session_mod = @import("session.zig");
 const backend_mod = @import("detect/backend.zig");
-const logfile = if (is_linux) @import("detect/linux/logfile.zig") else void;
-const journal = if (is_linux) @import("detect/linux/journal.zig") else void;
-const ebpf = if (is_linux) @import("detect/linux/ebpf.zig") else void;
-const utmp_mod = if (is_linux) @import("detect/linux/utmp.zig") else void;
-const logstream = if (is_macos) @import("detect/macos/logstream.zig") else void;
-const utmpx = if (is_macos) @import("detect/macos/utmpx.zig") else void;
-const audit_bsm = if (is_macos) @import("detect/macos/audit_bsm.zig") else void;
+const Supervisor = @import("detect/supervisor.zig").Supervisor;
 const logwriter = @import("notify/logwriter.zig");
 const desktop = if (is_linux) @import("notify/linux/desktop.zig") else if (is_macos) @import("notify/macos/desktop.zig") else void;
 const webhook = @import("notify/webhook.zig");
+const alerts = @import("notify/alerts.zig");
 const sink_mod = @import("notify/sink.zig");
 
 const VERSION = "0.6.2";
@@ -59,6 +54,11 @@ fn setupSignals() void {
 }
 
 pub fn main() !void {
+    // Internal: webhooks are delivered by a helper process, see webhook.zig
+    if (std.os.argv.len == 2 and std.mem.eql(u8, std.mem.span(std.os.argv[1]), webhook.HELPER_ARG)) {
+        std.process.exit(webhook.helperMain());
+    }
+
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
@@ -80,7 +80,7 @@ pub fn main() !void {
     var ring = try BroadcastBuffer(SSHEvent).init(allocator, 1024);
     defer ring.deinit();
 
-    const backend_type = backend_mod.probe(&config) orelse {
+    const backend_type = backend_mod.select(&config, .initEmpty()) orelse {
         std.debug.print("error: no detection backend available\n", .{});
         return error.Unexpected;
     };
@@ -91,7 +91,8 @@ pub fn main() !void {
         .config = &config,
         .should_stop = &should_stop,
     };
-    const detect_thread = try std.Thread.spawn(.{}, runBackend, .{ backend_type, &detect_ctx });
+    var supervisor = Supervisor{ .ctx = &detect_ctx, .active = .init(backend_type) };
+    const detect_thread = try std.Thread.spawn(.{}, Supervisor.run, .{&supervisor});
 
     // Start sink threads
     var log_ctx: ?sink_mod.SinkContext = null;
@@ -110,11 +111,11 @@ pub fn main() !void {
         std.debug.print("desktop sink: enabled\n", .{});
     }
 
-    var webhook_ctx: ?sink_mod.SinkContext = null;
-    var webhook_thread: ?std.Thread = null;
-    if (config.webhook_enabled and config.endpoints.len > 0) {
-        webhook_ctx = .{ .consumer = ring.consumer(), .config = &config, .should_stop = &should_stop };
-        webhook_thread = try std.Thread.spawn(.{}, webhook.run, .{&webhook_ctx.?});
+    const endpoints: []const config_mod.WebhookEndpoint = if (config.webhook_enabled) config.endpoints else &.{};
+    const webhooks = try allocator.alloc(Webhook, endpoints.len);
+    defer allocator.free(webhooks);
+    for (webhooks, endpoints) |*hook, endpoint| try hook.start(&ring, &config, endpoint);
+    if (endpoints.len > 0) {
         std.debug.print("webhook sink: {d} endpoints\n", .{config.endpoints.len});
     }
 
@@ -143,6 +144,7 @@ pub fn main() !void {
                 config.notify_on_auth_success = new_cfg.notify_on_auth_success;
                 config.notify_on_auth_failure = new_cfg.notify_on_auth_failure;
                 config.notify_on_disconnect = new_cfg.notify_on_disconnect;
+                config.group_auth_failures = new_cfg.group_auth_failures;
                 timeout_ns = @as(u64, new_cfg.auth_timeout_seconds) * std.time.ns_per_s;
                 // Free the new config's owned buffers (we didn't take its strings)
                 var tmp = new_cfg;
@@ -155,7 +157,8 @@ pub fn main() !void {
 
         // Session timeout inference — only for logfile/journal/utmp/logstream/utmpx backends.
         // eBPF and OpenBSM detect auth events directly and don't need inference.
-        if (backend_type != .ebpf and backend_type != .audit_bsm) {
+        const active = supervisor.active.load(.acquire);
+        if (active != .ebpf and active != .audit_bsm) {
             while (session_consumer.pop()) |ev| {
                 sessions.update(&ev);
             }
@@ -169,7 +172,7 @@ pub fn main() !void {
         if (should_dump.load(.acquire)) {
             should_dump.store(false, .release);
             std.debug.print("=== ssh-watcher status ===\n", .{});
-            std.debug.print("backend: {s}\n", .{@tagName(backend_type)});
+            std.debug.print("backend: {s}\n", .{@tagName(active)});
             std.debug.print("ring buffer write pos: {d} (capacity: {d})\n", .{
                 ring.write_pos.load(.monotonic), ring.capacity,
             });
@@ -181,7 +184,9 @@ pub fn main() !void {
             std.debug.print("drops (session): {d}\n", .{session_consumer.dropped});
             if (log_ctx) |*lc| std.debug.print("drops (log):     {d}\n", .{lc.consumer.dropped});
             if (desktop_ctx) |*dc| std.debug.print("drops (desktop): {d}\n", .{dc.consumer.dropped});
-            if (webhook_ctx) |*wc| std.debug.print("drops (webhook): {d}\n", .{wc.consumer.dropped});
+            for (webhooks, 1..) |*hook, i| std.debug.print("drops (webhook {d}): {d}, logins: {d}\n", .{
+                i, hook.contexts[0].consumer.dropped, hook.contexts[1].consumer.dropped,
+            });
             std.debug.print("parser misses:   {d}\n", .{detect_ctx.parse_misses.load(.monotonic)});
             std.debug.print("===========================\n", .{});
         }
@@ -193,33 +198,34 @@ pub fn main() !void {
     sdNotify("STOPPING=1\n");
     std.debug.print("shutting down\n", .{});
     detect_thread.join();
-    if (webhook_thread) |t| t.join();
+    for (webhooks) |*hook| for (hook.threads) |thread| thread.join();
     if (desktop_thread) |t| t.join();
     if (log_thread) |t| t.join();
     std.debug.print("ssh-watcher stopped\n", .{});
+    // Exit with an error so that the service manager notices and restarts us
+    if (supervisor.gave_up.load(.acquire)) return error.NoWorkingBackend;
 }
 
-fn runBackend(backend_type: backend_mod.BackendType, ctx: *backend_mod.Context) void {
-    // probe() can never return a foreign-OS backend, so each branch only
-    // needs to dispatch its own set. `unreachable` tells the optimizer
-    // (and human readers) what the invariant is.
-    if (is_linux) {
-        switch (backend_type) {
-            .logfile => logfile.run(ctx),
-            .journal => journal.run(ctx),
-            .ebpf => ebpf.run(ctx),
-            .utmp => utmp_mod.run(ctx),
-            .logstream, .audit_bsm, .utmpx_bsd => unreachable,
-        }
-    } else if (is_macos) {
-        switch (backend_type) {
-            .logstream => logstream.run(ctx),
-            .audit_bsm => audit_bsm.run(ctx),
-            .utmpx_bsd => utmpx.run(ctx),
-            .ebpf, .journal, .logfile, .utmp => unreachable,
+/// The two senders of a webhook endpoint. Must not move once started.
+const Webhook = struct {
+    contexts: [2]sink_mod.SinkContext,
+    senders: [2]webhook.Sender,
+    threads: [2]std.Thread,
+    login_refused: std.atomic.Value(bool),
+
+    fn start(self: *Webhook, ring: *BroadcastBuffer(SSHEvent), config: *const Config, endpoint: config_mod.WebhookEndpoint) !void {
+        self.login_refused = .init(false);
+        for (&self.contexts, &self.senders, &self.threads, [_]alerts.Alerts.Which{ .all_but_logins, .logins }) |*ctx, *sender, *thread, which| {
+            ctx.* = .{ .consumer = ring.consumer(), .config = config, .should_stop = &should_stop };
+            sender.* = .{
+                .queue = .{ .source = .{ .sink_ctx = ctx, .which = which } },
+                .endpoint = endpoint,
+                .login_refused = &self.login_refused,
+            };
+            thread.* = try std.Thread.spawn(.{}, webhook.Sender.run, .{sender});
         }
     }
-}
+};
 
 /// Comptime-selected sdNotify: real impl on Linux, no-op on other platforms.
 /// Avoids referencing `linux.*` types on macOS where `linux` is `void`.
@@ -307,15 +313,22 @@ test {
     _ = @import("template.zig");
     _ = @import("detect/patterns.zig");
     _ = @import("detect/backend.zig");
+    _ = @import("detect/supervisor.zig");
+    _ = @import("detect/log_events.zig");
+    _ = @import("detect/logins.zig");
     _ = @import("detect/ip.zig");
     _ = @import("session.zig");
     _ = @import("notify/sink.zig");
     _ = @import("notify/logwriter.zig");
     _ = @import("notify/webhook.zig");
+    _ = @import("notify/alerts.zig");
+    _ = @import("json.zig");
+    _ = @import("child.zig");
     if (is_linux) {
         _ = @import("detect/linux/logfile.zig");
         _ = @import("detect/linux/journal.zig");
         _ = @import("detect/linux/ebpf.zig");
+        _ = @import("detect/linux/auth_log.zig");
         _ = @import("detect/linux/utmp.zig");
         _ = @import("notify/linux/dbus.zig");
         _ = @import("notify/linux/desktop.zig");

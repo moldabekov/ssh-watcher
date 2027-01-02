@@ -164,6 +164,7 @@ notify_on_connection = false
 notify_on_auth_success = true
 notify_on_auth_failure = true
 notify_on_disconnect = false
+group_auth_failures = true  # see "Failed logins" below
 
 [desktop]
 enabled = true
@@ -188,13 +189,31 @@ max_retries = 3
 payload_template = '{"text": "SSH {event_type}: {username} from {source_ip} on {hostname}"}'
 ```
 
+### Webhooks
+
+Every endpoint is served independently. An attempt is given up after `timeout_seconds` and repeated up to `max_retries` times with growing pauses. Successful logins are sent separately from everything else and retried for up to an hour, so that neither an outage nor a flood of other alerts can hide them.
+
+Webhook URLs contain the secret needed to post, so ssh-watcher logs only their host name.
+
+### Failed logins
+
+Servers open to the internet see failed logins all day. To keep them from burying everything else, the first failed login of an address is alerted right away and the rest is summed up, e.g. "37 more failed logins from 203.0.113.7". Summaries come after 1 minute, then 2, 4 and so on up to an hour for as long as the attempts continue.
+
+- `group_auth_failures = false` sends one alert per failed login.
+- `notify_on_auth_failure = false` turns them off, in the log file as well.
+- The log file always has every failed login, and successful logins are always alerted without delay.
+
 ### Template variables
 
-`{event_type}`, `{username}`, `{source_ip}`, `{source_port}`, `{timestamp}`, `{session_id}`, `{pid}`, `{hostname}`
+`{event_type}`, `{username}`, `{source_ip}`, `{source_port}`, `{timestamp}`, `{session_id}`, `{pid}`, `{hostname}`, `{count}`
+
+`{count}` is the number of failed logins in a summary, otherwise 1. In a summary, `{event_type}` reads "Authentication Failed (37 more)" and `{source_ip}` is the most active address. `{source_ip}` is an IPv4 or IPv6 address, or `0.0.0.0` if it is unknown. In `{source_ip}:{source_port}`, IPv6 addresses are bracketed: `[2001:db8::7]:54321`.
 
 ### Backend selection
 
-In `auto` mode, the daemon probes backends in priority order and selects the best available. Platform-specific.
+In `auto` mode, the daemon probes backends in priority order and selects the best available. If a backend fails, the next one takes over. Platform-specific.
+
+If you name a backend and it fails, or none is left, ssh-watcher exits with an error instead of running without detecting anything; systemd then restarts it.
 
 **Linux:**
 
@@ -291,14 +310,17 @@ dbus-broker on modern Fedora/systemd rejects cross-UID D-Bus connections, so the
 
 ### eBPF backend
 
-Four BPF tracepoints compiled with CO-RE (Compile Once, Run Everywhere):
+Six BPF programs compiled with CO-RE (Compile Once, Run Everywhere):
 
 - `tp/sock/inet_sock_set_state` – TCP connection established on SSH port
+- `kprobe/inet_getname`, `kprobe/inet6_getname` – sshd looking up its client's address, which ties the client to the sshd process
 - `tp/sched/sched_process_fork` – sshd fork chain tracking for PID-to-connection correlation
 - `tp/sched/sched_process_exec` – user shell spawned under sshd (auth success)
 - `tp/sched/sched_process_exit` – sshd session process exit (disconnect); other sshd processes, such as `sshd -T` config checks and the listener, are ignored
 
 A BPF LRU hash map (`conn_map`) propagates client IP/port through sshd's fork chain, enabling accurate per-session correlation even with concurrent connections.
+
+The kernel cannot tell why a login failed, so failed logins are read from sshd's log (the journal, or else the log file), as are logins that start no program (`ssh -N`). These events carry `"backend":"journal"` or `"logfile"`.
 
 The BPF ELF object is embedded in the binary via `@embedFile` – no external file needed at runtime.
 
@@ -306,12 +328,12 @@ The BPF ELF object is embedded in the binary via `@embedFile` – no external fi
 
 Parse sshd log messages with pattern matching:
 
-- `Accepted password for <user> from <ip> port <port>`
-- `Accepted publickey for <user> from <ip> port <port>`
-- `Failed password for [invalid user] <user> from <ip> port <port>`
-- `Disconnected from user <user> <ip> port <port>`
-- `Connection closed by [authenticating user <user>] <ip> port <port>`
-- `Connection reset by <ip> port <port>`
+- `Accepted <method> for <user> from <ip> port <port>`
+- `Failed password|keyboard-interactive for [invalid user] <user> from <ip> port <port>`
+- `Connection closed|reset by [authenticating|invalid user <user>] <ip> port <port>`
+- `Disconnected from [authenticating|invalid] user <user> <ip> port <port>`
+
+A connection that ends while a user is still authenticating counts as one failed login, unless a failed password was already reported for it.
 
 For journal/logfile backends, connections with no auth event within `auth_timeout_seconds` are inferred as `auth_failure`.
 
@@ -358,12 +380,19 @@ ssh-watcher/
 │   ├── config.zig             # TOML parser, layered config
 │   ├── template.zig           # Notification templates with display names
 │   ├── session.zig            # Session correlation table
+│   ├── child.zig              # Child processes with a time limit
+│   ├── clock.zig              # Monotonic clock
+│   ├── json.zig               # JSON string escaping
 │   ├── detect/
 │   │   ├── backend.zig        # Backend interface and platform-aware probing
-│   │   ├── ip.zig             # Shared IPv4 parser (used by both OS backends)
-│   │   ├── patterns.zig       # sshd log pattern matcher (shared)
+│   │   ├── ip.zig             # Shared IPv4/IPv6 parser (used by both OS backends)
+│   │   ├── supervisor.zig     # Runs the backend, switches to another if it fails
+│   │   ├── patterns.zig       # sshd log parser (shared)
+│   │   ├── log_events.zig     # Turns parsed log messages into events (shared)
+│   │   ├── logins.zig         # Reports a login once when two sources see it
 │   │   ├── linux/
 │   │   │   ├── ebpf.zig       # eBPF backend (libbpf)
+│   │   │   ├── auth_log.zig   # Login results for the eBPF backend, from sshd's log
 │   │   │   ├── journal.zig    # systemd journal backend
 │   │   │   ├── logfile.zig    # Log file tailing backend (inotify)
 │   │   │   └── utmp.zig       # utmp polling backend (native struct)
@@ -373,6 +402,7 @@ ssh-watcher/
 │   │       └── utmpx.zig      # utmpx polling backend (@cImport utmpx.h)
 │   └── notify/
 │       ├── sink.zig           # Sink interface
+│       ├── alerts.zig         # Groups failed logins, gives logins priority (shared)
 │       ├── logwriter.zig      # JSON log writer (shared)
 │       ├── webhook.zig        # Webhook POST with retry (shared)
 │       ├── linux/

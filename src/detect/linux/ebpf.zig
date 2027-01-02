@@ -2,6 +2,9 @@ const std = @import("std");
 const SSHEvent = @import("../../event.zig").SSHEvent;
 const EventType = @import("../../event.zig").EventType;
 const Context = @import("../backend.zig").Context;
+const BroadcastBuffer = @import("../../ring_buffer.zig").BroadcastBuffer;
+const Config = @import("../../config.zig").Config;
+const clock = @import("../../clock.zig");
 
 const c = @cImport({
     @cInclude("bpf/libbpf.h");
@@ -18,8 +21,9 @@ const BpfEvent = extern struct {
     uid: u32,
     source_port: u16,
     dest_port: u16,
-    source_ip4: [4]u8,
+    source_ip: [16]u8,
     comm: [16]u8,
+    tracked: u8,
 };
 
 const MAX_LINKS = 8;
@@ -35,40 +39,27 @@ var seen_count: usize = 0;
 /// (session handler + privsep monitor). Track last disconnect by (IP, port)
 /// and suppress duplicates within a short window.
 const MAX_SEEN_DC = 32;
-const DcKey = struct { ip: [4]u8, port: u16, timestamp: u64 };
+const DcKey = struct { ip: [16]u8, port: u16, timestamp: u64 };
 var seen_dc: [MAX_SEEN_DC]DcKey = [_]DcKey{.{
-    .ip = .{ 0, 0, 0, 0 },
+    .ip = [_]u8{0} ** 16,
     .port = 0,
     .timestamp = 0,
 }} ** MAX_SEEN_DC;
 var seen_dc_count: usize = 0;
 
-/// Cache recent connection events so auth_success/disconnect can be enriched
-/// with the client IP/port (which only the connection tracepoint sees).
-const MAX_CONNS = 64;
-const ConnInfo = struct {
-    source_ip: [16]u8,
-    source_port: u16,
-    timestamp: u64,
-};
-var recent_conns: [MAX_CONNS]ConnInfo = [_]ConnInfo{.{
-    .source_ip = [_]u8{0} ** 16,
-    .source_port = 0,
-    .timestamp = 0,
-}} ** MAX_CONNS;
-var conn_count: usize = 0;
+/// Set when the kernel lacks the hooks that tie a client to its sshd process.
+/// Logins then get the address of the latest connection, which is wrong if
+/// another client connects in between, but better than nothing.
+var guess_client = false;
+const ConnInfo = struct { source_ip: [16]u8, source_port: u16 };
+var latest_conn: ?ConnInfo = null;
 
 /// Embedded BPF ELF object — compiled at build time by clang.
 const bpf_elf = @embedFile("../ssh_monitor.bpf.o");
 
-pub fn run(ctx: *Context) void {
-    runImpl(ctx) catch |err| {
-        std.log.err("ebpf backend: {}", .{err});
-    };
-}
-
-fn runImpl(ctx: *Context) !void {
+pub fn run(ctx: *Context) !void {
     global_ctx = ctx;
+    guess_client = false;
     defer global_ctx = null;
 
     const obj = c.bpf_object__open_mem(bpf_elf.ptr, bpf_elf.len, null) orelse {
@@ -113,9 +104,14 @@ fn runImpl(ctx: *Context) !void {
         if (prog == null) break;
         const link = c.bpf_program__attach(prog);
         if (link == null) {
-            const name_ptr = c.bpf_program__name(prog);
-            const name_str = if (name_ptr != null) std.mem.sliceTo(name_ptr, 0) else "unknown";
-            std.log.err("ebpf: failed to attach program {s}", .{name_str});
+            const name = std.mem.span(c.bpf_program__name(prog));
+            const section = std.mem.span(c.bpf_program__section_name(prog));
+            if (std.mem.startsWith(u8, section, "kprobe/")) {
+                std.log.warn("ebpf: no {s}, client addresses of overlapping logins may be mixed up", .{section});
+                guess_client = true;
+                continue;
+            }
+            std.log.err("ebpf: failed to attach program {s}", .{name});
             return error.Unexpected;
         }
         if (link_count < MAX_LINKS) {
@@ -144,6 +140,7 @@ fn runImpl(ctx: *Context) !void {
         const ret = c.ring_buffer__poll(rb, 100);
         if (ret < 0 and ret != -4) { // -4 = EINTR, ignore
             std.log.err("ebpf: ring_buffer__poll error: {d}", .{ret});
+            return error.Unexpected;
         }
     }
 }
@@ -153,7 +150,7 @@ fn handleEvent(_: ?*anyopaque, data: ?*anyopaque, _: usize) callconv(.c) c_int {
     const ctx = global_ctx orelse return 0;
 
     var ev = SSHEvent{ .backend = .ebpf };
-    ev.timestamp = bpf_ev.timestamp;
+    ev.timestamp = wallClock(bpf_ev.timestamp);
     ev.event_type = switch (bpf_ev.event_type) {
         0 => EventType.connection,
         1 => EventType.auth_success,
@@ -163,6 +160,7 @@ fn handleEvent(_: ?*anyopaque, data: ?*anyopaque, _: usize) callconv(.c) c_int {
     };
     ev.pid = bpf_ev.pid;
     ev.session_id = if (bpf_ev.ppid != 0) bpf_ev.ppid else bpf_ev.pid;
+    ev.source_ip = bpf_ev.source_ip;
     ev.source_port = bpf_ev.source_port;
 
     // Deduplicate auth_success per session_id — sshd spawns multiple
@@ -177,9 +175,11 @@ fn handleEvent(_: ?*anyopaque, data: ?*anyopaque, _: usize) callconv(.c) c_int {
         }
     }
     // On disconnect, clear the session from the seen set
+    var logged_in = false;
     if (ev.event_type == .disconnect) {
         for (seen_auth[0..seen_count], 0..) |sid, i| {
             if (sid == ev.session_id) {
+                logged_in = true;
                 seen_auth[i] = seen_auth[seen_count - 1];
                 seen_count -= 1;
                 break;
@@ -187,10 +187,18 @@ fn handleEvent(_: ?*anyopaque, data: ?*anyopaque, _: usize) callconv(.c) c_int {
         }
     }
 
-    // Resolve UID to username via getpwuid.
-    // Skip connection events — no auth has happened yet, and the UID
-    // from inet_sock_set_state is from softirq context (meaningless).
-    if (ev.event_type != .connection) {
+    if (ctx.logins) |logins| {
+        if (ev.event_type == .connection) logins.forget(&ev);
+        if (ev.event_type == .disconnect and logins.contains(&ev)) logged_in = true;
+    }
+
+    // Resolve UID to username via getpwuid. Leave it empty if nobody logged in:
+    // on a connection event the UID is meaningless (softirq context), and when
+    // a connection watched from its start ends as root without a login, that
+    // is sshd turning the client away.
+    const nobody = ev.event_type == .connection or
+        (ev.event_type == .disconnect and bpf_ev.uid == 0 and bpf_ev.tracked != 0 and !logged_in);
+    if (!nobody) {
         const pw = c.getpwuid(bpf_ev.uid);
         if (pw != null) {
             const name = std.mem.sliceTo(pw.*.pw_name, 0);
@@ -198,37 +206,20 @@ fn handleEvent(_: ?*anyopaque, data: ?*anyopaque, _: usize) callconv(.c) c_int {
         }
     }
 
-    // Map IPv4 bytes into IPv4-mapped-IPv6 format
-    ev.source_ip = [_]u8{0} ** 16;
-    ev.source_ip[10] = 0xff;
-    ev.source_ip[11] = 0xff;
-    ev.source_ip[12] = bpf_ev.source_ip4[0];
-    ev.source_ip[13] = bpf_ev.source_ip4[1];
-    ev.source_ip[14] = bpf_ev.source_ip4[2];
-    ev.source_ip[15] = bpf_ev.source_ip4[3];
 
-    // Connection events: cache IP/port for enriching later events
     if (ev.event_type == .connection) {
-        if (conn_count < MAX_CONNS) {
-            recent_conns[conn_count] = .{
-                .source_ip = ev.source_ip,
-                .source_port = ev.source_port,
-                .timestamp = ev.timestamp,
-            };
-            conn_count += 1;
-        }
+        latest_conn = .{ .source_ip = ev.source_ip, .source_port = ev.source_port };
     }
 
-    // Auth/disconnect events: fallback to cached IP if BPF conn_map missed
-    // (BPF fork-tracking provides accurate IP for most sessions)
-    if ((ev.event_type == .auth_success or ev.event_type == .disconnect) and
-        ev.source_ip[12] == 0 and ev.source_ip[13] == 0 and
-        ev.source_ip[14] == 0 and ev.source_ip[15] == 0)
-    {
-        if (conn_count > 0) {
-            const latest = &recent_conns[conn_count - 1];
-            ev.source_ip = latest.source_ip;
-            ev.source_port = latest.source_port;
+    if (ev.event_type != .connection and !ev.hasSourceIP()) {
+        if (guess_client) {
+            if (latest_conn) |conn| {
+                ev.source_ip = conn.source_ip;
+                ev.source_port = conn.source_port;
+            }
+        } else if (nobody and std.mem.eql(u8, std.mem.sliceTo(&bpf_ev.comm, 0), "sshd")) {
+            // No client, no login: a helper that sshd forked for itself
+            return 0;
         }
     }
 
@@ -242,19 +233,18 @@ fn handleEvent(_: ?*anyopaque, data: ?*anyopaque, _: usize) callconv(.c) c_int {
     // Dedup disconnect: multiple sshd processes exit per session teardown
     // (session handler + privsep monitor). Suppress duplicates by (IP, port).
     if (ev.event_type == .disconnect) {
-        const ip4 = ev.ipv4Slice();
         const dc_window: u64 = 5 * std.time.ns_per_s;
         const dc_scan_len = @min(seen_dc_count, MAX_SEEN_DC);
         for (seen_dc[0..dc_scan_len]) |*dk| {
-            if (std.mem.eql(u8, &dk.ip, &ip4) and dk.port == ev.source_port and
-                ev.timestamp -| dk.timestamp < dc_window)
+            if (std.mem.eql(u8, &dk.ip, &ev.source_ip) and dk.port == ev.source_port and
+                bpf_ev.timestamp -| dk.timestamp < dc_window)
             {
                 return 0; // duplicate within window
             }
         }
         // Record this disconnect (circular buffer)
         const idx = seen_dc_count % MAX_SEEN_DC;
-        seen_dc[idx] = .{ .ip = ip4, .port = ev.source_port, .timestamp = ev.timestamp };
+        seen_dc[idx] = .{ .ip = ev.source_ip, .port = ev.source_port, .timestamp = bpf_ev.timestamp };
         seen_dc_count +%= 1;
     }
 
@@ -317,4 +307,144 @@ test "sshd orphaned by a listener restart is still a session (OpenSSH before 9.8
 
 test "user command started by sshd is not a session" {
     try std.testing.expect(!isSessionProcess(.{ .comm = "bash", .parent = "sshd", .known_session = true }));
+}
+
+/// Convert bpf_ktime_get_ns(), which counts from boot, to the date the other
+/// backends report. Done per event so that clock changes do not add up.
+fn wallClock(ktime_ns: u64) u64 {
+    const now: u64 = @intCast(@max(@as(i128, 0), std.time.nanoTimestamp()));
+    const uptime_ns = clock.monotonic();
+    return now -| (uptime_ns -| ktime_ns);
+}
+
+test "BpfEvent matches struct ssh_event" {
+    const h = @cImport({
+        @cInclude("linux/types.h");
+        @cInclude("ssh_monitor.h");
+    });
+    try std.testing.expectEqual(@sizeOf(h.struct_ssh_event), @sizeOf(BpfEvent));
+    inline for (@typeInfo(BpfEvent).@"struct".fields) |f| {
+        try std.testing.expectEqual(@offsetOf(h.struct_ssh_event, f.name), @offsetOf(BpfEvent, f.name));
+    }
+}
+
+/// Feeds probe events through handleEvent and collects what it emits.
+const TestFeed = struct {
+    ring: BroadcastBuffer(SSHEvent),
+    config: Config = .{},
+    stop: std.atomic.Value(bool) = .init(false),
+    ctx: Context = undefined,
+    out: BroadcastBuffer(SSHEvent).Consumer = undefined,
+
+    fn start(self: *TestFeed) void {
+        seen_count = 0;
+        seen_dc_count = 0;
+        seen_dc = @splat(.{ .ip = @splat(0), .port = 0, .timestamp = 0 });
+        latest_conn = null;
+        guess_client = false;
+        self.ctx = .{ .ring = &self.ring, .config = &self.config, .should_stop = &self.stop };
+        self.out = self.ring.consumer();
+        global_ctx = &self.ctx;
+    }
+
+    fn finish(self: *TestFeed) void {
+        global_ctx = null;
+        self.ring.deinit();
+    }
+
+    fn send(self: *TestFeed, kind: EventType, pid: u32, ip: [16]u8, port: u16) ?SSHEvent {
+        var ev = BpfEvent{
+            .timestamp = 1000,
+            .event_type = @intFromEnum(kind),
+            .pid = pid,
+            .ppid = 0,
+            .uid = 0,
+            .source_port = port,
+            .dest_port = 22,
+            .source_ip = ip,
+            .comm = @splat(0),
+            .tracked = 1,
+        };
+        _ = handleEvent(null, &ev, @sizeOf(BpfEvent));
+        return self.out.pop();
+    }
+};
+
+const unknown_ip: [16]u8 = @splat(0);
+
+fn testIPv6(net: u8, host: u8) [16]u8 {
+    return .{ 0xfd, net } ++ [_]u8{0} ** 13 ++ .{host};
+}
+
+test "IPv6 client address survives from connect to disconnect" {
+    var feed = TestFeed{ .ring = try .init(std.testing.allocator, 16) };
+    feed.start();
+    guess_client = true;
+    defer feed.finish();
+
+    const client = testIPv6(0, 5);
+    try std.testing.expectEqual(client, feed.send(.connection, 1, client, 4000).?.source_ip);
+    const login = feed.send(.auth_success, 2, unknown_ip, 0).?;
+    try std.testing.expectEqual(client, login.source_ip);
+    try std.testing.expectEqual(4000, login.source_port);
+    try std.testing.expectEqual(client, feed.send(.disconnect, 2, client, 4000).?.source_ip);
+}
+
+test "disconnects of IPv6 clients differing only in the prefix are both reported" {
+    var feed = TestFeed{ .ring = try .init(std.testing.allocator, 16) };
+    feed.start();
+    defer feed.finish();
+
+    try std.testing.expect(feed.send(.disconnect, 1, testIPv6(1, 5), 4000) != null);
+    try std.testing.expect(feed.send(.disconnect, 2, testIPv6(2, 5), 4000) != null);
+    try std.testing.expect(feed.send(.disconnect, 3, testIPv6(2, 5), 4000) == null); // duplicate
+}
+
+test "login after many connections gets the latest client, not an old one" {
+    var feed = TestFeed{ .ring = try .init(std.testing.allocator, 16) };
+    feed.start();
+    guess_client = true;
+    defer feed.finish();
+
+    for (0..100) |i| _ = feed.send(.connection, 1, testIPv6(1, 1), @intCast(1000 + i));
+    _ = feed.send(.connection, 1, testIPv6(2, 9), 4000);
+    const login = feed.send(.auth_success, 2, unknown_ip, 0).?;
+    try std.testing.expectEqual(testIPv6(2, 9), login.source_ip);
+    try std.testing.expectEqual(4000, login.source_port);
+}
+
+test "event time is a real date, not time since boot" {
+    var feed = TestFeed{ .ring = try .init(std.testing.allocator, 16) };
+    feed.start();
+    defer feed.finish();
+
+    const before: u64 = @intCast(std.time.nanoTimestamp());
+    const ev = feed.send(.connection, 1, testIPv6(0, 5), 4000).?;
+    const uptime_ns = clock.monotonic();
+    // send() stamps probe events 1000 ns after boot
+    try std.testing.expect(ev.timestamp +| uptime_ns >= before);
+    try std.testing.expect(ev.timestamp <= @as(u64, @intCast(std.time.nanoTimestamp())));
+}
+
+test "client that never logged in is not reported as root" {
+    var feed = TestFeed{ .ring = try .init(std.testing.allocator, 16) };
+    feed.start();
+    defer feed.finish();
+
+    const rejected = feed.send(.disconnect, 7, testIPv6(0, 5), 4000).?;
+    try std.testing.expectEqualStrings("", rejected.usernameSlice());
+
+    _ = feed.send(.auth_success, 8, testIPv6(0, 6), 4001);
+    const root_session = feed.send(.disconnect, 8, testIPv6(0, 6), 4001).?;
+    try std.testing.expectEqualStrings("root", root_session.usernameSlice());
+}
+
+test "unknown client is not guessed when the probe tracks clients" {
+    var feed = TestFeed{ .ring = try .init(std.testing.allocator, 16) };
+    feed.start();
+    defer feed.finish();
+
+    _ = feed.send(.connection, 1, testIPv6(0, 5), 4000);
+    const login = feed.send(.auth_success, 2, unknown_ip, 0).?;
+    try std.testing.expect(!login.hasSourceIP());
 }

@@ -12,6 +12,7 @@ notify_on_connection = true			# "low", "normal", "critical"
 notify_on_auth_success = true
 notify_on_auth_failure = true
 notify_on_disconnect = true
+group_auth_failures = true			# one alert per address, then summaries; the log file has them all
 
 [desktop]
 enabled = true
@@ -19,7 +20,7 @@ urgency_connection = "low"
 urgency_success = "critical"
 urgency_failure = "normal"
 urgency_disconnect = "low"
-# template vars: {event_type}, {username}, {source_ip}, {source_port}, {timestamp}, {session_id}, {pid}, {hostname}
+# template vars: {event_type}, {username}, {source_ip}, {source_port}, {timestamp}, {session_id}, {pid}, {hostname}, {count}
 title_template = "SSH: {event_type}"
 body_template = "{username}@{source_ip}"
 

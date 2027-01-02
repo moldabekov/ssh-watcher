@@ -1,21 +1,16 @@
 const std = @import("std");
-const posix = std.posix;
 const SSHEvent = @import("../../event.zig").SSHEvent;
 const Config = @import("../../config.zig").Config;
 const template = @import("../../template.zig");
 const sink = @import("../sink.zig");
+const alerts = @import("../alerts.zig");
+const clock = @import("../../clock.zig");
+const child_process = @import("../../child.zig");
 
 /// Absolute path avoids PATH-planting attacks: osascript is at this location
 /// on every supported macOS release. Never resolve via PATH from a root
 /// LaunchDaemon whose env we don't fully control.
 const OSASCRIPT_BIN = "/usr/bin/osascript";
-
-/// Minimum gap between two successive notification spawns. An attacker can
-/// trigger hundreds of failed-auth events per second; without this throttle
-/// each one would fork an osascript process, producing a noisy notification
-/// storm. First event per window still fires; additional ones are dropped
-/// until the cooldown elapses.
-const NOTIFY_COOLDOWN_NS: i128 = 200 * std.time.ns_per_ms;
 
 /// Max time we wait for an osascript child to finish before killing it.
 /// osascript can hang indefinitely when the user session is in a weird
@@ -44,7 +39,8 @@ pub fn run(ctx: *sink.SinkContext) void {
         std.log.info("desktop: notifications will appear as 'Script Editor' in Notification Center", .{});
     }
 
-    var last_notify_ns: i128 = 0;
+    var queue = alerts.AlertQueue{ .source = .{ .sink_ctx = ctx } };
+    var cooldown = alerts.PopupCooldown{};
 
     while (!ctx.stopped()) {
         if (!ready) {
@@ -61,16 +57,18 @@ pub fn run(ctx: *sink.SinkContext) void {
             continue;
         }
 
-        if (ctx.consumer.pop()) |ev| {
-            if (!sink.shouldNotify(ctx.config, ev.event_type)) continue;
-            const now = std.time.nanoTimestamp();
-            if (now - last_notify_ns < NOTIFY_COOLDOWN_NS) continue;
-            last_notify_ns = now;
+        queue.collect(clock.monotonic());
+        if (queue.pop()) |ev| {
+            if (!cooldown.allows(ctx.config, &ev, clock.monotonic())) continue;
             sendNotification(ctx.config, &ev);
+            cooldown.shown(clock.monotonic());
         } else {
             std.Thread.sleep(50 * std.time.ns_per_ms);
         }
     }
+    if (!ready) return;
+    queue.collectRest(clock.monotonic());
+    while (queue.popForShutdown()) |ev| sendNotification(ctx.config, &ev);
 }
 
 /// Probe once at startup: run `osascript -e "return 1"` and check exit status.
@@ -85,21 +83,21 @@ fn probeOsascript() bool {
     child.stdout_behavior = .Ignore;
     child.stderr_behavior = .Ignore;
     child.spawn() catch return false;
-    const term = waitWithTimeout(&child, OSASCRIPT_TIMEOUT_NS) orelse {
-        std.log.debug("desktop: probe osascript timed out", .{});
+    const code = child_process.waitWithTimeout(&child, OSASCRIPT_TIMEOUT_NS, child_process.NoIdle{}) orelse {
+        std.log.debug("desktop: probe osascript failed or timed out", .{});
         return false;
     };
-    return switch (term) {
-        .Exited => |code| code == 0,
-        else => false,
-    };
+    return code == 0;
 }
 
 fn sendNotification(config: *const Config, ev: *const SSHEvent) void {
     var title_buf: [256]u8 = undefined;
     var body_buf: [512]u8 = undefined;
     const title = template.expand(config.title_template, ev, &title_buf) catch "SSH Event";
-    const body = template.expand(config.body_template, ev, &body_buf) catch "unknown";
+    const body = (if (ev.repeated) |repeated|
+        template.summaryText(ev, repeated, &body_buf)
+    else
+        template.expand(config.body_template, ev, &body_buf)) catch "unknown";
 
     var esc_title_buf: [512]u8 = undefined;
     var esc_body_buf: [1024]u8 = undefined;
@@ -123,49 +121,11 @@ fn sendNotification(config: *const Config, ev: *const SSHEvent) void {
     child.stderr_behavior = .Ignore;
     child.spawn() catch return;
 
-    const term = waitWithTimeout(&child, OSASCRIPT_TIMEOUT_NS) orelse {
-        std.log.debug("desktop: osascript timed out after {d}ns; killed", .{OSASCRIPT_TIMEOUT_NS});
+    const code = child_process.waitWithTimeout(&child, OSASCRIPT_TIMEOUT_NS, child_process.NoIdle{}) orelse {
+        std.log.debug("desktop: osascript crashed or took longer than {d}ns", .{OSASCRIPT_TIMEOUT_NS});
         return;
     };
-    switch (term) {
-        .Exited => |code| if (code != 0) {
-            std.log.debug("desktop: osascript exited with code {d}", .{code});
-        },
-        else => std.log.debug("desktop: osascript terminated abnormally: {}", .{term}),
-    }
-}
-
-/// Non-blocking wait loop. Polls waitpid(WNOHANG) until the child exits
-/// or timeout_ns elapses. On timeout, sends SIGKILL and reaps. Returns the
-/// actual Term on clean exit, or null on timeout (child was killed).
-fn waitWithTimeout(child: *std.process.Child, timeout_ns: u64) ?std.process.Child.Term {
-    const pid = child.id;
-    const poll_ns: u64 = 50 * std.time.ns_per_ms;
-    var waited: u64 = 0;
-    while (waited < timeout_ns) {
-        const res = posix.waitpid(pid, std.posix.W.NOHANG);
-        if (res.pid != 0) {
-            const term = decodeStatus(res.status);
-            child.term = term;
-            return term;
-        }
-        std.Thread.sleep(poll_ns);
-        waited += poll_ns;
-    }
-    // Timed out — hard kill and reap.
-    _ = posix.kill(pid, posix.SIG.KILL) catch {};
-    const res = posix.waitpid(pid, 0);
-    child.term = decodeStatus(res.status);
-    return null;
-}
-
-fn decodeStatus(status: u32) std.process.Child.Term {
-    // POSIX status encoding: low byte = signal or 0, next byte = exit code.
-    const low: u8 = @truncate(status & 0x7f);
-    const high: u8 = @truncate((status >> 8) & 0xff);
-    if (low == 0) return .{ .Exited = high };
-    if (low == 0x7f) return .{ .Stopped = high };
-    return .{ .Signal = low };
+    if (code != 0) std.log.debug("desktop: osascript exited with code {d}", .{code});
 }
 
 /// Escape AppleScript string-literal metacharacters. {username} and IP

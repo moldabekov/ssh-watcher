@@ -52,6 +52,9 @@ pub const Config = struct {
     notify_on_auth_success: bool = true,
     notify_on_auth_failure: bool = true,
     notify_on_disconnect: bool = false,
+    /// Alert only the first failed login of an address, then send summaries.
+    /// The log file always has every event.
+    group_auth_failures: bool = true,
 
     desktop_enabled: bool = true,
     urgency_connection: Urgency = .low,
@@ -159,7 +162,8 @@ fn applyValue(config: *Config, section: Section, endpoints: *std.ArrayList(Webho
             if (eq(key, "notify_on_connection")) config.notify_on_connection = parseBool(val)
             else if (eq(key, "notify_on_auth_success")) config.notify_on_auth_success = parseBool(val)
             else if (eq(key, "notify_on_auth_failure")) config.notify_on_auth_failure = parseBool(val)
-            else if (eq(key, "notify_on_disconnect")) config.notify_on_disconnect = parseBool(val);
+            else if (eq(key, "notify_on_disconnect")) config.notify_on_disconnect = parseBool(val)
+            else if (eq(key, "group_auth_failures")) config.group_auth_failures = parseBool(val);
         },
         .desktop => {
             if (eq(key, "enabled")) config.desktop_enabled = parseBool(val)
@@ -234,6 +238,7 @@ pub fn mergeConfigs(base: Config, over: Config) Config {
     m.notify_on_auth_success = over.notify_on_auth_success;
     m.notify_on_auth_failure = over.notify_on_auth_failure;
     m.notify_on_disconnect = over.notify_on_disconnect;
+    if (!over.group_auth_failures) m.group_auth_failures = false;
     m.desktop_enabled = over.desktop_enabled;
     m.urgency_connection = over.urgency_connection;
     m.urgency_success = over.urgency_success;
@@ -305,4 +310,15 @@ test "defaults" {
     try std.testing.expect(!config.notify_on_connection);
     try std.testing.expect(config.desktop_enabled);
     try std.testing.expect(!config.log_enabled);
+}
+
+test "group_auth_failures is on unless a config turns it off" {
+    var default = try parse(std.testing.allocator, "[events]\nnotify_on_auth_failure = true\n");
+    defer default.deinit();
+    var off = try parse(std.testing.allocator, "[events]\ngroup_auth_failures = false\n");
+    defer off.deinit();
+    try std.testing.expect(default.group_auth_failures);
+    try std.testing.expect(!off.group_auth_failures);
+    try std.testing.expect(!mergeConfigs(off, default).group_auth_failures);
+    try std.testing.expect(!mergeConfigs(default, off).group_auth_failures);
 }

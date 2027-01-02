@@ -16,8 +16,9 @@ struct ssh_event {
     __u32 uid;
     __u16 source_port;
     __u16 dest_port;
-    __u8 source_ip4[4];
+    __u8 source_ip[16]; /* IPv4 is v4-mapped (::ffff:a.b.c.d); all zero = unknown */
     __u8 comm[16];
+    __u8 tracked; /* disconnect: the process was watched since its fork */
 };
 
 #endif

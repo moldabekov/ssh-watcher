@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
     const bpf_compile: ?*std.Build.Step = if (target.result.os.tag == .linux) blk: {
         const step = b.addSystemCommand(&.{
             "sh", "-c",
-            "test -f bpf/vmlinux.h && clang -target bpf -D__TARGET_ARCH_x86_64 -O2 -g -I bpf -c bpf/ssh_monitor.bpf.c -o src/detect/ssh_monitor.bpf.o || echo 'note: bpf/vmlinux.h not found, using committed .bpf.o'",
+            "test -f bpf/vmlinux.h && clang -target bpf -D__TARGET_ARCH_x86 -O2 -g -I bpf -c bpf/ssh_monitor.bpf.c -o src/detect/ssh_monitor.bpf.o || echo 'note: bpf/vmlinux.h not found, using committed .bpf.o'",
         });
         break :blk &step.step;
     } else null;

@@ -190,6 +190,9 @@ jobs:
           curl -L "https://github.com/upx/upx/releases/download/v$UPX_VERSION/upx-$UPX_VERSION-amd64_linux.tar.xz" | tar xJ
           sudo cp "upx-$UPX_VERSION-amd64_linux/upx" /usr/local/bin/
 
+      - name: Run tests
+        run: zig build test
+
       - name: Build
         run: zig build release
 

@@ -6,13 +6,11 @@ const Urgency = @import("../../config.zig").Urgency;
 const dbus = @import("dbus.zig");
 const template = @import("../../template.zig");
 const sink = @import("../sink.zig");
+const alerts = @import("../alerts.zig");
+const clock = @import("../../clock.zig");
+const child_process = @import("../../child.zig");
 
 const c = @cImport({ @cInclude("pwd.h"); });
-
-/// Minimum gap between two successive notification spawns. A brute-force
-/// SSH probe generates many failed-auth events per second; without this
-/// throttle the notify-send fallback path would fork a child per event.
-const NOTIFY_COOLDOWN_NS: i128 = 200 * std.time.ns_per_ms;
 
 pub fn run(ctx: *sink.SinkContext) void {
     // Probe once at startup — if no notification path works, disable silently
@@ -21,19 +19,21 @@ pub fn run(ctx: *sink.SinkContext) void {
         return;
     }
 
-    var last_notify_ns: i128 = 0;
+    var queue = alerts.AlertQueue{ .source = .{ .sink_ctx = ctx } };
+    var cooldown = alerts.PopupCooldown{};
 
     while (!ctx.stopped()) {
-        if (ctx.consumer.pop()) |ev| {
-            if (!sink.shouldNotify(ctx.config, ev.event_type)) continue;
-            const now = std.time.nanoTimestamp();
-            if (now - last_notify_ns < NOTIFY_COOLDOWN_NS) continue;
-            last_notify_ns = now;
+        queue.collect(clock.monotonic());
+        if (queue.pop()) |ev| {
+            if (!cooldown.allows(ctx.config, &ev, clock.monotonic())) continue;
             sendNotification(ctx.config, &ev);
+            cooldown.shown(clock.monotonic());
         } else {
             std.Thread.sleep(50 * std.time.ns_per_ms);
         }
     }
+    queue.collectRest(clock.monotonic());
+    while (queue.popForShutdown()) |ev| sendNotification(ctx.config, &ev);
 }
 
 /// Check if any user has a D-Bus session bus socket.
@@ -59,7 +59,10 @@ fn sendNotification(config: *const Config, ev: *const SSHEvent) void {
     var title_buf: [256]u8 = undefined;
     var body_buf: [512]u8 = undefined;
     const title = template.expand(config.title_template, ev, &title_buf) catch "SSH Event";
-    const body = template.expand(config.body_template, ev, &body_buf) catch "unknown";
+    const body = (if (ev.repeated) |repeated|
+        template.summaryText(ev, repeated, &body_buf)
+    else
+        template.expand(config.body_template, ev, &body_buf)) catch "unknown";
     const urgency = urgencyByte(config, ev.event_type);
     sendToSessions(title, body, urgency);
 }
@@ -155,7 +158,7 @@ fn notifySendFallback(title: []const u8, body: []const u8, urgency: u8, target_u
     child.gid = if (fallback_pw != null) fallback_pw.*.pw_gid else target_uid;
 
     child.spawn() catch return;
-    _ = child.wait() catch {};
+    _ = child_process.waitWithTimeout(&child, 3 * std.time.ns_per_s, child_process.NoIdle{});
 }
 
 fn urgencyByte(config: *const Config, et: EventType) u8 {

@@ -8,9 +8,7 @@ const Context = @import("../backend.zig").Context;
 // configuration.
 // const c = @cImport({ @cInclude("bsm/libbsm.h"); });
 
-pub fn run(ctx: *Context) void {
+pub fn run(_: *Context) !void {
     std.log.err("audit_bsm: OpenBSM backend not yet implemented; use 'logstream' instead", .{});
-    while (!ctx.stopped()) {
-        std.Thread.sleep(1 * std.time.ns_per_s);
-    }
+    return error.NotImplemented;
 }

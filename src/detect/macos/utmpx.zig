@@ -10,13 +10,7 @@ const c = @cImport({
 const POLL_INTERVAL_NS = 2 * std.time.ns_per_s;
 const SHUTDOWN_CHECK_NS = 250 * std.time.ns_per_ms;
 
-pub fn run(ctx: *Context) void {
-    runImpl(ctx) catch |err| {
-        std.log.err("utmpx backend: {}", .{err});
-    };
-}
-
-fn runImpl(ctx: *Context) !void {
+pub fn run(ctx: *Context) !void {
     var known = std.AutoHashMap(u32, void).init(std.heap.page_allocator);
     defer known.deinit();
 
