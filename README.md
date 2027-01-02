@@ -40,10 +40,10 @@ Pre-built binaries and packages from [GitHub Releases](https://github.com/moldab
 |-------|------|-------------|
 | `ssh-watcher-static_VERSION_amd64.deb` | Debian/Ubuntu package | None (static) |
 | `ssh-watcher-static-VERSION-1.x86_64.rpm` | Fedora/RHEL package | None (static) |
-| `ssh-watcher_VERSION_amd64.deb` | Debian/Ubuntu package | libsystemd0, libbpf1 |
-| `ssh-watcher-VERSION-1.x86_64.rpm` | Fedora/RHEL package | systemd-libs, libbpf |
+| `ssh-watcher_VERSION_amd64.deb` | Debian 12+, Ubuntu 24.04+ package | libbpf1 |
+| `ssh-watcher-VERSION-1.x86_64.rpm` | Fedora/RHEL package | libbpf |
 | `ssh-watcher-x86_64-linux-static` | Static binary (musl) | None |
-| `ssh-watcher-x86_64-linux` | Dynamic binary (glibc) | libsystemd, libbpf |
+| `ssh-watcher-x86_64-linux` | Dynamic binary (glibc) | libbpf |
 | `ssh-watcher-x86_64-macos` | Intel macOS binary (ad-hoc signed) | macOS 11+ |
 | `ssh-watcher-aarch64-macos` | Apple Silicon macOS binary (ad-hoc signed) | macOS 11+ |
 
@@ -54,7 +54,6 @@ Pre-built binaries and packages from [GitHub Releases](https://github.com/moldab
 - Zig 0.15.2+
 - clang (for BPF compilation)
 - libbpf-devel
-- systemd-devel (or elogind-dev on musl systems)
 - bpftool (for generating `vmlinux.h`, optional – pre-compiled BPF object included)
 - upx (for `zig build release` / `zig build release-static` – binary compression)
 
@@ -87,6 +86,9 @@ zig build
 
 # Run tests
 zig build test
+
+# Test a built package the way a user meets it (needs podman or docker)
+packaging/test/run.sh debian:12 ssh-watcher_VERSION_amd64.deb
 
 # Production build (ReleaseSmall + LTO + strip + UPX)
 zig build release
@@ -322,6 +324,8 @@ A BPF LRU hash map (`conn_map`) propagates client IP/port through sshd's fork ch
 
 The kernel cannot tell why a login failed, so failed logins are read from sshd's log (the journal, or else the log file), as are logins that start no program (`ssh -N`). These events carry `"backend":"journal"` or `"logfile"`.
 
+eBPF sees every sshd on the machine, including those in containers. Their connections appear with the addresses used inside the container, often `127.0.0.1`.
+
 The BPF ELF object is embedded in the binary via `@embedFile` – no external file needed at runtime.
 
 ### Journal / logfile backends
@@ -388,12 +392,13 @@ ssh-watcher/
 │   │   ├── ip.zig             # Shared IPv4/IPv6 parser (used by both OS backends)
 │   │   ├── supervisor.zig     # Runs the backend, switches to another if it fails
 │   │   ├── patterns.zig       # sshd log parser (shared)
+│   │   ├── follow.zig         # Reads the output of journalctl or macOS log as it grows
 │   │   ├── log_events.zig     # Turns parsed log messages into events (shared)
 │   │   ├── logins.zig         # Reports a login once when two sources see it
 │   │   ├── linux/
 │   │   │   ├── ebpf.zig       # eBPF backend (libbpf)
 │   │   │   ├── auth_log.zig   # Login results for the eBPF backend, from sshd's log
-│   │   │   ├── journal.zig    # systemd journal backend
+│   │   │   ├── journal.zig    # systemd journal backend (journalctl)
 │   │   │   ├── logfile.zig    # Log file tailing backend (inotify)
 │   │   │   └── utmp.zig       # utmp polling backend (native struct)
 │   │   └── macos/
@@ -418,7 +423,8 @@ ssh-watcher/
 │   ├── preinstall.sh          # RPM upgrade: remember whether the service was on
 │   ├── postinstall.sh         # DEB/RPM post-install (daemon-reload, restart on upgrade)
 │   ├── preremove.sh           # DEB/RPM uninstall (stop + disable service)
-│   └── rpm-posttrans.sh       # RPM upgrade: restore the remembered state
+│   ├── rpm-posttrans.sh       # RPM upgrade: restore the remembered state
+│   └── test/run.sh            # Test a package on a distribution with real SSH logins
 ├── nfpm.yaml                  # DEB/RPM package definition
 └── install.sh                 # Platform-aware install script (Linux + macOS)
 ```

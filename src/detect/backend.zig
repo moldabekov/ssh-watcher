@@ -85,7 +85,7 @@ pub fn select(config: *const Config, failed: BackendSet) ?BackendType {
 pub fn available(backend: BackendType) bool {
     return switch (backend) {
         .ebpf => is_linux and checkPath("/sys/kernel/btf/vmlinux"),
-        .journal => is_linux and checkPath("/run/systemd/system"),
+        .journal => is_linux and checkPath("/run/systemd/system") and checkPath(@import("linux/journal.zig").JOURNALCTL),
         .logfile => is_linux and (checkPath("/var/log/auth.log") or checkPath("/var/log/secure")),
         .utmp => is_linux and checkPath("/var/run/utmp"),
         .logstream => is_macos and checkPath(MACOS_LOG_BIN),

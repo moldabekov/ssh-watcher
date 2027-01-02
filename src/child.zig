@@ -66,7 +66,8 @@ test "the exit code of a finished child is returned" {
     try std.testing.expectEqual(0, waitWithTimeout(&child, 10 * std.time.ns_per_s, NoIdle{}).?);
 }
 
-fn openFiles() usize {
+/// For tests that look for leaks.
+pub fn openFiles() usize {
     var count: usize = 0;
     for (0..256) |fd| {
         // Not posix.fcntl: it treats a closed descriptor as a bug

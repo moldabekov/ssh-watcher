@@ -315,6 +315,7 @@ test {
     _ = @import("detect/backend.zig");
     _ = @import("detect/supervisor.zig");
     _ = @import("detect/log_events.zig");
+    _ = @import("detect/follow.zig");
     _ = @import("detect/logins.zig");
     _ = @import("detect/ip.zig");
     _ = @import("session.zig");

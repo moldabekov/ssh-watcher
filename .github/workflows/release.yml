@@ -6,13 +6,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   ZIG_VERSION: "0.15.2"
-  ELOGIND_VERSION: "255.22"
-  # Alpine's musl patches for exactly that elogind version. Bump together.
-  ALPINE_APORTS_COMMIT: "9416a13b598ab7034389706331a4e04e260fd8d0"
   LIBBPF_VERSION: "v1.7.0"
   UPX_VERSION: "5.1.1"
   # Opt into Node 24 runtime for all JS actions (including transitive
@@ -32,15 +29,8 @@ jobs:
         run: |
           apk add --no-cache \
             git curl xz tar bash coreutils \
-            build-base clang llvm meson ninja pkgconf \
-            linux-headers musl-dev \
-            zlib-dev zlib-static \
-            elfutils-dev \
-            libcap-dev libcap-static \
-            elogind-dev util-linux-dev eudev-dev \
-            zstd-dev zstd-static util-linux-static \
-            dbus-dev acl-dev libseccomp-dev linux-pam-dev pcre2-dev m4 binutils \
-            python3 py3-jinja2 gperf gettext-dev
+            build-base clang llvm pkgconf linux-headers musl-dev \
+            zlib-dev zlib-static elfutils-dev zstd-dev zstd-static
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -64,7 +54,7 @@ jobs:
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: /tmp/musl-sysroot
-          key: musl-alpine-elogind-${{ env.ELOGIND_VERSION }}-${{ env.LIBBPF_VERSION }}-v33
+          key: musl-alpine-${{ env.LIBBPF_VERSION }}-v34
 
       - name: Build musl sysroot
         if: steps.cache-sysroot.outputs.cache-hit != 'true'
@@ -75,8 +65,8 @@ jobs:
           mkdir -p "$SYSROOT"/{lib,include}
 
           # Copy Alpine's system static libs + headers
-          for lib in libz.a libelf.a libcap.a libzstd.a libmount.a libblkid.a libudev.a; do
-            cp "/usr/lib/$lib" "$SYSROOT/lib/" 2>/dev/null || true
+          for lib in libz.a libelf.a libzstd.a; do
+            cp "/usr/lib/$lib" "$SYSROOT/lib/"
           done
           cp /usr/include/libelf.h /usr/include/gelf.h "$SYSROOT/include/" 2>/dev/null || true
 
@@ -87,46 +77,6 @@ jobs:
             OBJDIR=/tmp/libbpf-build DESTDIR="$SYSROOT" prefix=/ LIBDIR=/lib install
           cd -
 
-          # --- elogind (provides libsystemd-compatible API, musl-native) ---
-          # Use Alpine's musl compatibility patches, pinned so that a change
-          # upstream cannot break this build
-          ALPINE_APORTS="https://raw.githubusercontent.com/alpinelinux/aports/$ALPINE_APORTS_COMMIT/community/elogind"
-          git clone --depth=1 -b "V$ELOGIND_VERSION" https://github.com/elogind/elogind /tmp/elogind
-          cd /tmp/elogind
-          # Apply ALL Alpine musl patches
-          patches=$(curl -fsSL --retry 5 "$ALPINE_APORTS/APKBUILD" | grep '^\t0' | tr -d '\t')
-          for patch_file in $patches; do
-            echo "Applying $patch_file"
-            curl -fsSL --retry 5 "$ALPINE_APORTS/$patch_file" | patch -p1
-          done
-          LDFLAGS="-lintl" meson setup build \
-            --default-library=static \
-            -Dman=false \
-            -Dtests=false \
-            -Dutmp=false
-          # Full build like Alpine — ignore daemon link errors
-          meson compile -C build || true
-          # Collect ALL compiled objects into fat archive
-          mkdir -p /tmp/elogind-objs && cd /tmp/elogind-objs
-          # Include only library objects (*.a.p/ dirs) — no executable objects
-          find /tmp/elogind/build -path '*.a.p/*.o' | while read f; do
-            cp "$f" . 2>/dev/null || true
-          done
-          echo "=== elogind objects: $(ls -a *.o .*.o 2>/dev/null | wc -l) ==="
-          ar rcs "$SYSROOT/lib/libelogind.a" *.o .*.o
-          cd /tmp/elogind
-          # Compile errors are tolerated above, so make sure the API we link
-          # against is really there before this sysroot gets cached
-          nm "$SYSROOT/lib/libelogind.a" 2>/dev/null | grep ' T sd_journal_open$'
-          cp "$SYSROOT/lib/libelogind.a" "$SYSROOT/lib/libsystemd.a"
-          ls -la "$SYSROOT/lib/"*.a
-          # elogind's headers are sd-journal compatible
-          mkdir -p "$SYSROOT/include/systemd"
-          cp /usr/include/elogind/sd-journal.h "$SYSROOT/include/systemd/"
-          cp /usr/include/elogind/sd-id128.h "$SYSROOT/include/systemd/"
-          cp /usr/include/elogind/_sd-common.h "$SYSROOT/include/systemd/"
-          cd -
-
           echo "=== Sysroot ==="
           find "$SYSROOT/lib" -name '*.a' | sort
 
@@ -135,7 +85,7 @@ jobs:
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: /tmp/musl-sysroot
-          key: musl-alpine-elogind-${{ env.ELOGIND_VERSION }}-${{ env.LIBBPF_VERSION }}-v33
+          key: musl-alpine-${{ env.LIBBPF_VERSION }}-v34
 
       - name: Build ssh-watcher (fully static)
         run: zig build release-static -Dmusl-sysroot=/tmp/musl-sysroot
@@ -163,7 +113,7 @@ jobs:
       - name: Install deps
         uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
         with:
-          packages: clang llvm libsystemd-dev libbpf-dev
+          packages: clang llvm libbpf-dev
           version: v1
 
       - name: Cache Zig
@@ -266,7 +216,6 @@ jobs:
   package:
     name: Build DEB/RPM packages
     needs: [build-static, build-dynamic]
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -281,6 +230,16 @@ jobs:
           name: ssh-watcher-x86_64-linux
           path: artifacts/dynamic
 
+      - name: Determine version
+        run: |
+          VERSION=$(sed -n 's/^    \.version = "\(.*\)",$/\1/p' build.zig.zon)
+          grep -q "^const VERSION = \"$VERSION\";$" src/main.zig
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $VERSION" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
       - name: Install nfpm
         run: |
           curl -fL "https://github.com/goreleaser/nfpm/releases/download/v2.46.1/nfpm_2.46.1_amd64.deb" -o nfpm.deb
@@ -288,17 +247,13 @@ jobs:
 
       - name: Build static packages (no runtime deps)
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          export VERSION
           cp artifacts/static/ssh-watcher-x86_64-linux-static ssh-watcher
           chmod +x ssh-watcher
           nfpm pkg --config nfpm.yaml --packager deb --target "ssh-watcher-static_${VERSION}_amd64.deb"
           nfpm pkg --config nfpm.yaml --packager rpm --target "ssh-watcher-static-${VERSION}-1.x86_64.rpm"
 
-      - name: Build dynamic packages (libsystemd + libbpf)
+      - name: Build dynamic packages (libbpf)
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          export VERSION
           cp artifacts/dynamic/ssh-watcher-x86_64-linux ssh-watcher
           chmod +x ssh-watcher
           nfpm pkg --config nfpm-dynamic.yaml --packager deb --target "ssh-watcher_${VERSION}_amd64.deb"
@@ -315,10 +270,51 @@ jobs:
             ssh-watcher*.deb
             ssh-watcher*.rpm
 
+  # Install every package where people use it, keep the default config and log
+  # in with real SSH. Nothing is released unless all of them detect it.
+  test-packages:
+    name: Test on ${{ matrix.image }}
+    needs: package
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:12", packages: "ssh-watcher_*.deb ssh-watcher-static_*.deb" }
+          - { image: "debian:13", packages: "ssh-watcher_*.deb ssh-watcher-static_*.deb" }
+          - { image: "ubuntu:24.04", packages: "ssh-watcher_*.deb ssh-watcher-static_*.deb" }
+          # No libbpf1 there, so only the static package can be installed
+          - { image: "ubuntu:22.04", packages: "ssh-watcher-static_*.deb" }
+          - { image: "fedora:latest", packages: "ssh-watcher-[0-9]*.rpm ssh-watcher-static-*.rpm" }
+          - { image: "almalinux:9", packages: "ssh-watcher-[0-9]*.rpm ssh-watcher-static-*.rpm" }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ssh-watcher-packages
+          path: packages
+      - name: Install, log in, upgrade, remove
+        env:
+          ENGINE: docker
+          EXPECT_EBPF: 1
+          IMAGE: ${{ matrix.image }}
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          failed=0
+          cd packages
+          for package in $PACKAGES; do
+            ../packaging/test/run.sh "$IMAGE" "$package" || failed=1
+          done
+          exit $failed
+
   release:
     name: Create release
-    needs: [build-static, build-dynamic, build-macos, package]
+    needs: [build-static, build-dynamic, build-macos, package, test-packages]
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

@@ -30,7 +30,7 @@ pub fn build(b: *std.Build) void {
 
     // --- Release: dynamic (glibc) ---
     // zig build release
-    // Runtime deps: glibc, libsystemd.so, libbpf.so
+    // Runtime deps: glibc, libbpf.so
     const release_step = b.step("release", "Build glibc production binary (ReleaseSmall, LTO, strip, upx)");
     {
         const resolved = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
@@ -53,7 +53,7 @@ pub fn build(b: *std.Build) void {
     // --- Release: fully static (musl) ---
     // zig build release-static -Dmusl-sysroot=/path/to/sysroot
     // Produces a zero-dependency static binary. Requires .a files compiled
-    // against musl for: libsystemd, libbpf, libelf, zlib.
+    // against musl for: libbpf, libelf, zlib, zstd.
     // CI builds these from source (see .github/workflows/release.yml).
     const static_step = b.step("release-static", "Build fully static musl binary (needs -Dmusl-sysroot)");
     const musl_sysroot = b.option([]const u8, "musl-sysroot", "Path to musl sysroot with static libs");
@@ -119,13 +119,9 @@ fn addExe(
         }),
     });
 
-    // OS-conditional library linking. Names match each platform's
-    // pkg-config / framework lookup rules — "libsystemd" is the
-    // pkg-config package name (not just the SONAME), so we must keep
-    // the "lib" prefix here even though "bpf" and "bsm" omit it.
+    // OS-conditional library linking
     const os_tag = target.result.os.tag;
     if (os_tag == .linux) {
-        exe.root_module.linkSystemLibrary("libsystemd", .{});
         exe.root_module.linkSystemLibrary("bpf", .{});
         // Unit tests import the probe's pure-C helpers (bpf/sshd_process.h)
         exe.root_module.addIncludePath(b.path("bpf"));
@@ -177,16 +173,10 @@ fn addStaticExe(
         }),
     });
     // All deps static from sysroot — use bare names (linker prepends "lib")
-    // elogind archive has internal cross-deps — force whole inclusion
-    exe.root_module.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/libelogind.a", .{sysroot}) });
     exe.root_module.linkSystemLibrary("bpf", .{ .preferred_link_mode = .static });
     exe.root_module.linkSystemLibrary("elf", .{ .preferred_link_mode = .static });
     exe.root_module.linkSystemLibrary("z", .{ .preferred_link_mode = .static });
     exe.root_module.linkSystemLibrary("zstd", .{ .preferred_link_mode = .static });
-    exe.root_module.linkSystemLibrary("cap", .{ .preferred_link_mode = .static });
-    exe.root_module.linkSystemLibrary("mount", .{ .preferred_link_mode = .static });
-    exe.root_module.linkSystemLibrary("blkid", .{ .preferred_link_mode = .static });
-    exe.root_module.linkSystemLibrary("udev", .{ .preferred_link_mode = .static });
     exe.root_module.link_libc = true;
     exe.want_lto = true;
 

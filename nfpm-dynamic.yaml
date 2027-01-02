@@ -11,13 +11,11 @@ homepage: "https://github.com/moldabekov/ssh-watcher"
 overrides:
   deb:
     depends:
-      - libsystemd0
       - libbpf1
     conflicts:
       - ssh-watcher-static
   rpm:
     depends:
-      - systemd-libs
       - libbpf
     conflicts:
       - ssh-watcher-static
